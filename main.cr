@@ -76,6 +76,14 @@ class Query
     end
     @db.query sql
   end
+
+  def explain(analyze)
+    String.build do |io|
+      @db.query_each("EXPLAIN #{analyze ? "ANALYZE" : ""} #{self.sql}") do |r|
+        io << r.read.to_s << "\n"
+      end
+    end
+  end
 end
 
 # Convenient wrapper to use HTML.escape in an io writer.
@@ -118,14 +126,20 @@ class HTMLRender
   end
 
   def table(io)
+    return if @query.sql == ""
+    begin
+      columns = @query.columns
+      t1 = Time.monotonic
+      q = @query.execute
+      t2 = Time.monotonic
+    rescue ex
+      return sql_error io, ex
+    end
     io << "<table><thead><tr>"
-    @query.columns.each {|c| io << "<th>" << esc(c) << "</th>"}
+    columns.each {|c| io << "<th>" << esc(c) << "</th>"}
     io << "</tr></thead>\
            <tbody>"
     num = 0
-    t1 = Time.monotonic
-    q = @query.execute
-    t2 = Time.monotonic
     # TODO: Max rows limit or something
     q.each do
       num += 1
@@ -138,6 +152,20 @@ class HTMLRender
     q.close
     io << "\n</tbody></table>"
     io << "<p>" << num << " results in " << (t2-t1).total_seconds << " seconds.</p>"
+  end
+
+  def explain(io)
+    return if @query.sql == ""
+    # TODO: Remember parameter when switching tabs
+    analyze = @req.query_params["analyze"]?
+    io << %{\
+      <fieldset>\
+        <label><input type="checkbox" name="analyze" value="1"} << (analyze ? " checked" : "") << %{>Analyze</label>\
+        <br>\
+        <button type="submit" name="tab" value="e">Update</button>\
+      </fieldset>}
+    res = @query.explain(analyze != nil)
+    io << "<pre>" << res << "</pre>"
   rescue ex; sql_error io, ex
   end
 
@@ -145,15 +173,18 @@ class HTMLRender
     io << %{\
       <main>\
       <form>\
-        <textarea placeholder="SQL goes here..." name="sql" rows=10>} << esc(@query.input) << %{</textarea>\
-        <input type="submit" name="tab" value="Table">\
-        <input type="submit" name="tab" value="Explain">\
-        <input type="submit" name="tab" value="Graph">\
-        <input type="submit" name="tab" value="Export">\
-        <input type="submit" name="tab" value="Save">}
+        <textarea placeholder="SQL goes here..." name="sql" \
+            rows=} << (@query.input.count('\n')+1).clamp(10,20) <<
+            ">" << esc(@query.input) << %{</textarea>\
+        <button type="submit" name="tab" value="t">Table</button>\
+        <button type="submit" name="tab" value="e">Explain</button>\
+        <button type="submit" name="tab" value="g">Graph</button>\
+        <button type="submit" name="tab" value="x">Export</button>\
+        <button type="submit" name="tab" value="s">Save</button>}
     case @req.query_params["tab"]?
-    when "Explain"
-    when "Graph", "Export", "Save"
+    when "e"
+      self.explain io
+    when "g", "x", "s"
       io << "<em>TODO</em>"
     else self.table io
     end
