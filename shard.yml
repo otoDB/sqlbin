@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Yoran Heling <projects@yorhel.nl>
+# SPDX-License-Identifier: AGPL-3.0-only
+name: sqliaas
+version: 0.1.0
+
+dependencies:
+  pg:
+    github: will/crystal-pg
+
+targets:
+  sqliaas:
+    main: main.cr
+
+crystal: 1.9.2
+
+license: AGPL3-only

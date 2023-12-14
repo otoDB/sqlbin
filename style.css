@@ -1,0 +1,29 @@
+/* SPDX-FileCopyrightText: Yoran Heling <projects@yorhel.nl>
+ * SPDX-License-Identifier: AGPL-3.0-only */
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box:
+}
+body {
+    display: flex;
+    flex-direction: column;
+}
+
+header {
+    background: #ccc;
+    display: flex;
+}
+header menu {
+    list-style-type: none;
+    display: flex;
+    align-items: end;
+}
+header menu:last-child {
+    margin-left: auto;
+}
+header li {
+    margin-left: 10px;
+}
+
+textarea { width: 100% }

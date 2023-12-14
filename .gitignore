@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: Yoran Heling <projects@yorhel.nl>
+# SPDX-License-Identifier: AGPL-3.0-only
+bin/
+lib/
+shard.lock
+*~
