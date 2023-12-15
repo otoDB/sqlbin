@@ -11,7 +11,7 @@ body {
 }
 
 header {
-    background: #ccc;
+    background: #ddd;
     display: flex;
 }
 header menu {
@@ -26,4 +26,36 @@ header li {
     margin-left: 10px;
 }
 
-textarea { width: 100% }
+textarea {
+    width: 100%;
+}
+nav {
+    width: 100%;
+    background: #ddd;
+}
+nav button {
+    background: #ddd;
+    padding: 3px 5px;
+    border: 0;
+    cursor: pointer;
+}
+nav button:hover, nav button.sel {
+    background: #fff;
+}
+fieldset {
+    border: 0;
+}
+
+table {
+    border-collapse: collapse;
+}
+th {
+    text-align: left;
+}
+td, th {
+    padding: 1px 7px 1px 3px;
+    font-size: small;
+}
+tr:nth-child(even) {
+    background: #eee;
+}
