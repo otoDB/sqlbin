@@ -13,6 +13,7 @@ body {
 header {
     background: #ddd;
     display: flex;
+    padding: 0px 5px;
 }
 header menu {
     list-style-type: none;
@@ -30,20 +31,28 @@ textarea {
     width: 100%;
 }
 nav {
-    width: 100%;
     background: #ddd;
+    display: flex;
+    padding: 0px 10px;
 }
-nav button {
+nav button.tab {
     background: #ddd;
     padding: 3px 5px;
     border: 0;
     cursor: pointer;
 }
-nav button:hover, nav button.sel {
+nav button.tab:hover, nav button.sel {
     background: #fff;
 }
+nav button:not(.tab) {
+    margin-left: auto;
+}
+
 fieldset {
     border: 0;
+}
+button {
+    padding: 2px 5px;
 }
 
 table {
@@ -58,4 +67,7 @@ td, th {
 }
 tr:nth-child(even) {
     background: #eee;
+}
+.int {
+    text-align: right;
 }

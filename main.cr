@@ -26,6 +26,7 @@ class Query
 
   @db : DB::Connection
   @columns : (Nil | Array(String))
+  @intcolumns = [] of Bool
 
   def initialize(@db, params : URI::Params)
     @input = params["sql"]? || ""
@@ -43,14 +44,19 @@ class Query
   # - CREATE TEMPORARY VIEW: slower, prolly can't handle duplicate names, may have other limitations
   # - PREPARE + pg_prepared_statements: gives result *types* in version 16+, still no names
   # Why do I need the column names at all? See execute().
-  # (Can also grab column_type while we're at it, if we want to special-case some common types)
   def columns
     @columns || begin
       q = @db.query "SELECT * FROM (#{self.sql}\n) x LIMIT 0"
       @columns = q.column_names
+      @intcolumns = q.column_names.map_with_index {|_, i| q.column_type(i).in?(Int16,Int32,Int64)}
       q.close
       @columns.not_nil!
     end
+  end
+
+  def column_int?(i)
+    columns
+    @intcolumns[i]
   end
 
   # Run the query and return a ResultSet.
@@ -120,7 +126,10 @@ module HTML
         return HTML.sql_error io, ex
       end
       io << "<table><thead><tr>"
-      columns.each {|c| io << "<th>" << HTML.esc(c) << "</th>"}
+      columns.each_with_index do |c, i|
+        io << "<th" << (@query.column_int?(i) ? %{ class="int"} : "") << ">"
+        io << HTML.esc(c) << "</th>"
+      end
       io << "</tr></thead>\
              <tbody>"
       num = 0
@@ -128,8 +137,9 @@ module HTML
       q.each do
         num += 1
         io << "\n<tr>"
-        q.column_count.times do
-          io << "<td>" << HTML.esc(q.read.to_s) << "</td>"
+        q.column_count.times do |i|
+          io << "<td" << (@query.column_int?(i) ? %{ class="int"} : "") << ">"
+          io << HTML.esc(q.read.to_s) << "</td>"
         end
         io << "</tr>"
       end
@@ -218,12 +228,15 @@ module HTML
               ">" << HTML.esc(@query.input) << %{</textarea>\
           <nav>}
       tabs.each do |t|
-        io << %{<button type="submit" name="tab" value="} << t.id << %{"}
-        io << %{ class="sel"} if t == tab
-        io << %{>} << t.label << %{</button>}
+        io << %{<button type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
+        io << t.label << %{</button>}
         t.params.each do |p|
           io << %{<input type="hidden" name="#{p}" value="#{@req.query_params[p]}">} if @req.query_params[p]?
         end if t != tab && t.responds_to? :params
+      end
+      # TODO: "Copy & edit" button if this query is in view mode
+      if tab.in?(QueryTable, QueryExplain, QueryGraph)
+        io << %{<button type="submit" name="tab" value="} << tab.id << %{">Run</button>}
       end
       io << "</nav>"
       io << tab.new @req, @query
