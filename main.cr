@@ -5,6 +5,7 @@ require "ini"
 require "db"
 require "pg"
 require "sqlite3"
+require "json"
 require "http/server"
 
 
@@ -25,6 +26,8 @@ end
 
 class Conf
   getter db : String, storage : String, bind
+  getter id_anon, name_anon
+  getter id_header : (String|Nil), name_header : (String|Nil)
 
   def initialize(path)
     conf = INI.parse File.open path
@@ -32,6 +35,12 @@ class Conf
     @db = server["db"]? || raise "Missing 'db' setting"
     @storage = server["storage"]? || raise "Missing 'storage' setting"
     @bind = server["bind"]? || "tcp://127.0.0.0:8000/"
+
+    user = conf["user"]? || {} of String => String
+    @id_anon = user["id_anon"]? || "anonymous"
+    @name_anon = user["name_anon"]? || "Anonymous"
+    @id_header = user["id_header"]?
+    @name_header = user["name_header"]?
   end
 end
 
@@ -71,15 +80,34 @@ class Storage
         created    int NOT NULL DEFAULT (unixepoch('now')),
         updated    int NOT NULL DEFAULT (unixepoch('now')),
         user       text NOT NULL REFERENCES users(id),
-        name       text NOT NULL,
+        title      text NOT NULL,
         sql        text NOT NULL,
         params     text NOT NULL,
-        UNIQUE (user, name)
+        UNIQUE (user, title)
       ) STRICT
       SQL
       ver += 1
     end
     @db.exec "PRAGMA user_version = #{ver}"
+  end
+
+  def update_user(id, name)
+    @db.exec "UPDATE users SET name = ?2 WHERE id = ?1 AND name <> ?2", id, name
+  end
+
+  def save_query(query, user_id, user_name)
+    @db.exec "INSERT INTO users (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", user_id, user_name
+    id = Random::Secure.rand(Int64)
+    @db.scalar(%{\
+      INSERT INTO queries (id, visibility, user, title, sql, params) \
+                   VALUES (?1, ?2,         ?3,   ?4,    ?5,  ?6) \
+      ON CONFLICT (user, title) DO UPDATE SET \
+        updated = unixepoch('now'), \
+        visibility = ?2, \
+        sql = ?5, \
+        params = ?6 \
+      RETURNING id\
+    }, id, query.vis.value, user_id, query.title, query.input, query.stored_params.to_json).as(Int64)
   end
 end
 
@@ -87,15 +115,23 @@ storage = Storage.new config.storage
 
 
 class Query
-  getter input, analyze : Bool
+  getter input, analyze : Bool, title, vis
 
   @db : DB::Connection
   @columns : (Nil | Array(String))
   @intcolumns = [] of Bool
 
+  enum Visibility
+    Private
+    Unlisted
+    Public
+  end
+
   def initialize(@db, params : URI::Params)
     @input = params["sql"]? || ""
     @analyze = params.has_key? "analyze"
+    @title = params["title"]? || ""
+    @vis = (params["vis"]? || "").to_i?.try {|v| v >= 0 && v <= 2 ? Visibility.new v : Visibility::Public} || Visibility::Public
   end
 
   def sql
@@ -156,6 +192,26 @@ class Query
       end
     end
   end
+
+  # Fields stored in the "params" column
+  def stored_params
+    p = Hash(String,String).new
+    p["analyze"] = "1" if analyze
+    p
+  end
+
+  # Fields passed around in our form (excluding "sql")
+  def form_params
+    p = stored_params
+    p["vis"] = vis.value.to_s if vis != Visibility::Public
+    p["title"] = title if title != ""
+    p
+  end
+
+  def save(ctx)
+    id = ctx.storage.save_query(self, ctx.user_id, ctx.user_name)
+    sprintf "%08x", id.to_u64!
+  end
 end
 
 # Embedding HTML as strings is garbage, but at least we get to create useful abstractions this way.
@@ -176,7 +232,7 @@ module HTML
   end
 
   struct QueryTable
-    def initialize(@req : HTTP::Request, @query : Query); end
+    def initialize(@req : Context, @query : Query); end
     def self.id; 't'; end
     def self.label; "Table"; end
     def to_s(io)
@@ -215,7 +271,7 @@ module HTML
   end
 
   struct QueryExplain
-    def initialize(@req : HTTP::Request, @query : Query); end
+    def initialize(@req : Context, @query : Query); end
     def self.id; 'e'; end
     def self.label; "Explain"; end
     def self.params; ["analyze"]; end
@@ -237,7 +293,7 @@ module HTML
   end
 
   struct QueryGraph
-    def initialize(@req : HTTP::Request, @query : Query); end
+    def initialize(@req : Context, @query : Query); end
     def self.id; 'g'; end
     def self.label; "Graph"; end
     def to_s(io)
@@ -246,7 +302,7 @@ module HTML
   end
 
   struct QueryExport
-    def initialize(@req : HTTP::Request, @query : Query); end
+    def initialize(@req : Context, @query : Query); end
     def self.id; 'x'; end
     def self.label; "Export"; end
     def to_s(io)
@@ -255,39 +311,53 @@ module HTML
   end
 
   struct QuerySave
-    def initialize(@req : HTTP::Request, @query : Query); end
+    def initialize(@req : Context, @query : Query); end
     def self.id; 's'; end
     def self.label; "Save"; end
+    def self.params; ["title","vis"]; end
     def to_s(io)
-      io << "<em>TODO</em>"
+      io << %{\
+        <fieldset>
+          Title: <input type="text" name="title" value="} << HTML.esc(@query.title) << %{">\
+          <br>
+          If you already have a saved query with the this title, it will be overwritten.\
+          <br>\
+          Visibility: <select name="vis">\
+            <option value="0"} << (@query.vis == Query::Visibility::Private  ? " selected" : "") << %{>Private</option>\
+            <option value="1"} << (@query.vis == Query::Visibility::Unlisted ? " selected" : "") << %{>Unlisted</option>\
+            <option value="2"} << (@query.vis == Query::Visibility::Public   ? " selected" : "") << %{>Public</option>\
+          </select>\
+          <br>\
+          <button type="submit" formmethod="post" name="save" value="1">Save</button>\
+        </fieldset>}
     end
   end
 
   class Render
-    def initialize(@req : HTTP::Request, @query : Query); end
+    def initialize(@req : Context, @query : Query); end
 
     def header(io)
       # This will be more dynamic in the future. The second part at least.
-      io << <<-HTML
-      <header>
-        <h1>SQLiaaS</h1>
-        <menu>
-          <li><a href="/">New</a></li>
-          <li><a href="">Browse</a></li>
-          <li><a href="">Explore</a></li>
-          <li><a href="">About</a></li>
-        </menu>
-        <menu>
-          <li>[anonymous]</li>
-          <li><a href="">My queries</a></li>
-        </menu>
-      </header>
-      HTML
+      io << %{\
+      <header>\
+        <h1>SQLiaaS</h1>\
+        <menu>\
+          <li><a href="/">New</a></li>\
+          <li><a href="">Schema</a></li>\
+          <li><a href="">Explore</a></li>\
+          <li><a href="">About</a></li>\
+        </menu>\
+        <menu>\
+          <li>} << @req.user_name << %{</li>\
+          <li><a href="/~} << @req.user_id << %{">My queries</a></li>\
+        </menu>\
+      </header>}
     end
 
     def main(io)
       tabs = [QueryTable, QueryExplain, QueryGraph, QueryExport, QuerySave]
       tab = tabs.find(tabs[0]) {|t| t.id == @req.query_params["tab"]?.try(&.[0]?) }
+      params = @query.form_params
       io << %{\
         <main>\
         <form>\
@@ -299,7 +369,7 @@ module HTML
         io << %{<button type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
         io << t.label << %{</button>}
         t.params.each do |p|
-          io << %{<input type="hidden" name="#{p}" value="#{@req.query_params[p]}">} if @req.query_params[p]?
+          io << %{<input type="hidden" name="#{p}" value="#{params[p]}">} if params[p]?
         end if t != tab && t.responds_to? :params
       end
       # TODO: "Copy & edit" button if this query is in view mode
@@ -330,8 +400,23 @@ module HTML
 end
 
 
-server = HTTP::Server.new do |ctx|
-  req, res = ctx.request, ctx.response
+class Context
+  getter config, req, storage
+  getter user_id : String, user_name : String
+
+  def initialize(@config : Conf, @storage : Storage, @req : HTTP::Request)
+    @user_id   = config.id_header  .try {|h| @req.headers[h]? || config.id_anon  } || config.id_anon
+    @user_name = config.name_header.try {|h| @req.headers[h]? || config.name_anon} || config.name_anon
+    storage.update_user user_id, user_name
+  end
+
+  def query_params
+    @req.query_params
+  end
+end
+
+server = HTTP::Server.new do |context|
+  req, res = context.request, context.response
   puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
   if req.path == "/robots.txt"
     res.content_type = "text/plain"
@@ -341,13 +426,25 @@ server = HTTP::Server.new do |ctx|
     res.headers["Cache-Control"] = "max-age=31536000"
     res.headers["Content-Encoding"] = "gzip"
     res.print CSS_BODY
-  else
+  elsif req.path == "/"
     db.using_connection do |conn|
-      res.content_type = "text/html; charset=utf8"
-      res.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
-      query = Query.new conn, req.query_params
-      res << HTML::Render.new req, query
+      ctx = Context.new config, storage, req
+      if req.method == "POST"
+        query = Query.new conn, req.form_params
+        id = query.save ctx
+        res.status = HTTP::Status::SEE_OTHER
+        res.headers["Location"] = "/query/#{id}"
+      else
+        query = Query.new conn, ctx.query_params
+        res.content_type = "text/html; charset=utf8"
+        res.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+        res << HTML::Render.new ctx, query
+      end
     end
+  else
+    res.status = HTTP::Status::NOT_FOUND
+    res.content_type = "text/plain"
+    res << "404 Page Not Found"
   end
 end
 
