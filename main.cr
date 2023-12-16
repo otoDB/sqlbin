@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Yoran Heling <projects@yorhel.nl>
 # SPDX-License-Identifier: AGPL-3.0-only
+require "option_parser"
 require "ini"
 require "db"
 require "pg"
+require "sqlite3"
 require "http/server"
 
 
@@ -10,15 +12,78 @@ CSS_BODY = {{ `gzip -nc style.css`.stringify }}
 CSS_PATH = {{ "/" + `sha1sum style.css | head -c 16`.stringify + ".css" }}
 
 
-module Conf
-  # TODO: Error reporting could be a lot nicer
-  # Also TODO: Config path from command line
-  CONF = INI.parse File.open "config.ini"
-  DB_URL = CONF[""]["db"]
-  BIND = CONF[""]["bind"]? || "tcp://127.0.0.0:8000/"
+config_path = "config.ini"
+
+OptionParser.parse do |parser|
+  parser.banner = "Usage: sqliaas [arguments]"
+  parser.on("-c PATH", "--config=PATH", "Path to the configation file") {|p| config_path = p}
+  parser.on("-h", "--help", "Show this help") do
+    puts parser
+    exit
+  end
 end
 
-db = DB.open Conf::DB_URL
+class Conf
+  getter db : String, storage : String, bind
+
+  def initialize(path)
+    conf = INI.parse File.open path
+    server = conf["server"]? || raise "Missing [server] configuration block"
+    @db = server["db"]? || raise "Missing 'db' setting"
+    @storage = server["storage"]? || raise "Missing 'storage' setting"
+    @bind = server["bind"]? || "tcp://127.0.0.0:8000/"
+  end
+end
+
+begin
+  config = Conf.new config_path
+rescue ex
+  puts "Error reading configuration from '#{config_path}': #{ex.message}"
+  exit 1
+end
+
+db = DB.open config.db
+
+class Storage
+  @db : DB::Database
+
+  def initialize(@path : String)
+    Dir.mkdir_p @path, 0o700
+    Dir.mkdir "#{@path}/db" if !Dir.exists? "#{@path}/db"
+    Dir.mkdir "#{@path}/cache" if !Dir.exists? "#{@path}/cache"
+    @db = DB.open "sqlite3://#{@path}/db/db.sqlite3"
+    init_schema
+  end
+
+  private def init_schema
+    ver = @db.scalar("PRAGMA user_version").as(Int64)
+    if ver == 0
+      @db.exec <<-SQL
+      CREATE TABLE users (
+        id     text PRIMARY KEY,
+        name   text
+      ) STRICT
+      SQL
+      @db.exec <<-SQL
+      CREATE TABLE queries (
+        id         int PRIMARY KEY,
+        visibility int NOT NULL,
+        created    int NOT NULL DEFAULT (unixepoch('now')),
+        updated    int NOT NULL DEFAULT (unixepoch('now')),
+        user       text NOT NULL REFERENCES users(id),
+        name       text NOT NULL,
+        sql        text NOT NULL,
+        params     text NOT NULL,
+        UNIQUE (user, name)
+      ) STRICT
+      SQL
+      ver += 1
+    end
+    @db.exec "PRAGMA user_version = #{ver}"
+  end
+end
+
+storage = Storage.new config.storage
 
 
 class Query
@@ -46,7 +111,7 @@ class Query
   # Why do I need the column names at all? See execute().
   def columns
     @columns || begin
-      q = @db.query "SELECT * FROM (#{self.sql}\n) x LIMIT 0"
+      q = @db.query("SELECT * FROM (#{sql}\n) x LIMIT 0").as(PG::ResultSet)
       @columns = q.column_names
       @intcolumns = q.column_names.map_with_index {|_, i| q.column_type(i).in?(Int16,Int32,Int64)}
       q.close
@@ -68,25 +133,25 @@ class Query
   # possibly be expected to do that for every possible type.
   # TODO: Find a way to use the text protocol instead?
   def execute
-    sql = String.build do |str|
+    q = String.build do |str|
       str << "SELECT"
-      self.columns.each_with_index do |c, i|
+      columns.each_with_index do |c, i|
         str << "," if i > 0
         str << " col_#{i}::text"
       end
-      str << " FROM (#{self.sql}\n) x ("
-      self.columns.each_index do |i|
+      str << " FROM (#{sql}\n) x ("
+      columns.each_index do |i|
         str << "," if i > 0
         str << " col_#{i}"
       end
       str << ")"
     end
-    @db.query sql
+    @db.query q
   end
 
   def explain
     String.build do |io|
-      @db.query_each("EXPLAIN #{@analyze ? "ANALYZE" : ""} #{self.sql}") do |r|
+      @db.query_each("EXPLAIN #{@analyze ? "ANALYZE" : ""} #{sql}") do |r|
         io << r.read.to_s << "\n"
       end
     end
@@ -106,7 +171,6 @@ module HTML
   def self.esc(s); Escape.new(s); end
 
   def self.sql_error(io, ex)
-    # TODO: might want to verify that we actually got an SQL exception and not something else
     io << "<h1>SQL error</h1>"
     io << "<p>" << esc(ex.message.as(String)) << "</p>"
   end
@@ -134,6 +198,7 @@ module HTML
              <tbody>"
       num = 0
       # TODO: Max rows limit or something
+      # TODO: Format URLs, insert <br>'s for multiline values, summarize large columns?
       q.each do
         num += 1
         io << "\n<tr>"
@@ -156,15 +221,18 @@ module HTML
     def self.params; ["analyze"]; end
     def to_s(io)
       return if @query.sql == ""
+      begin
+        res = @query.explain
+      rescue ex
+        HTML.sql_error io, ex
+      end
       io << %{\
         <fieldset>\
           <label><input type="checkbox" name="analyze" value="1"} << (@query.analyze ? " checked" : "") << %{>Analyze</label>\
           <br>\
           <button type="submit" name="tab" value="e">Update</button>\
-        </fieldset>}
-      res = @query.explain
-      io << "<pre>" << res << "</pre>"
-    rescue ex; HTML.sql_error io, ex
+        </fieldset>\
+        <pre>} << res << "</pre>"
     end
   end
 
@@ -254,8 +322,8 @@ module HTML
           <title>New query</title>\
         </head>\
         <body>}
-      self.header io
-      self.main io
+      header io
+      main io
       io << "</body></html>"
     end
   end
@@ -265,7 +333,10 @@ end
 server = HTTP::Server.new do |ctx|
   req, res = ctx.request, ctx.response
   puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
-  if req.path == CSS_PATH
+  if req.path == "/robots.txt"
+    res.content_type = "text/plain"
+    res << "User-agent: *\nDisallow: /\n"
+  elsif req.path == CSS_PATH
     res.content_type = "text/css"
     res.headers["Cache-Control"] = "max-age=31536000"
     res.headers["Content-Encoding"] = "gzip"
@@ -273,13 +344,14 @@ server = HTTP::Server.new do |ctx|
   else
     db.using_connection do |conn|
       res.content_type = "text/html; charset=utf8"
+      res.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
       query = Query.new conn, req.query_params
       res << HTML::Render.new req, query
     end
   end
 end
 
-server.bind Conf::BIND
+server.bind config.bind
 server.each_address {|a| puts "Listening on #{a}"}
 server.listen
 db.close
