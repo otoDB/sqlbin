@@ -238,7 +238,7 @@ class Query
   def save(ctx)
     @title = "Unnamed" if @title == ""
     id = ctx.storage.save_query(self, ctx.user_id, ctx.user_name)
-    sprintf "%08x", id.to_u64!
+    sprintf "%016x", id.to_u64!
   end
 end
 
@@ -343,8 +343,13 @@ module HTML
     def self.id; 's'; end
     def self.label; "Save"; end
     def self.params; ["title","vis"]; end
+    def self.pre_header(io)
+      # Need to ensure that the first submit button in the form is our save button,
+      # otherwise hitting the enter key in an input won't save.
+      io << %{<button class="hidden" type="submit" formaction="/" formmethod="post" name="save" value="1"></button>}
+    end
     def to_s(io)
-      # BUG: The "Save" button is not the default form action; hitting enter while editing the title won't save.
+      # TODO: <select> to indicate which query to overwrite instead.
       io << %{\
         <fieldset>
           Title: <input type="text" name="title" value="} << HTML.esc(@query.title) << %{">\
@@ -389,19 +394,35 @@ module HTML
       params = @query.form_params
       qid = @query.id
       if qid
-        # TODO: Display user who submitted this
-        # TODO: Summarize SQL, it can be rather verbose when the interesting content is usually the data
         io << %{\
-        <h2>} << HTML.esc(@query.title) << %{</h2>\
-        <pre>} << HTML.esc(@query.input) << %{</pre>\
-        <nav>}
+          <h2>} << HTML.esc(@query.title) << %{</h2> \
+          by <a href="/~} << HTML.esc(@query.user_id||"") << %{">} << HTML.esc(@query.user_name||"") << %{</a>}
+        if @query.input.count('\n') > 4
+          io << %{
+            <details>\
+              <summary>\
+                <pre>} << HTML.esc(@query.input.split("\n")[0..2].join("\n")) << %{</pre>\
+                <pre class="ellipsis">[...]</pre>
+              </summary>\
+              <pre>} << HTML.esc(@query.input.split("\n")[3..].join("\n")) << %{</pre>\
+            </details>}
+        else
+          io << "<pre>" << HTML.esc(@query.input) << "</pre>"
+        end
+        io << "<nav>"
         tabs.each do |t|
           next if t == QuerySave
           next if t == QueryGraph # TODO: Display when a graph has been configured
           io << %{<a href="/} << qid << (t == QueryTable ? "" : "/"+t.id) << %{"\
             class="tab} << (t == tab ? " sel" : "") << %{">} << t.label << %{</a>}
         end
-        io << %{<a href="/?tab=} << tab.id << "&sql=" << URI.encode_www_form(@query.input) << "&" << params << %{">Edit</a>}
+        io << %{<form action="/">\
+          <input type="hidden" name="sql" value="} << HTML.esc(@query.input) << %{">\
+          <input type="hidden" name="tab" value="} << tab.id << %{">}
+        params.each do |k,v|
+          io << %{<input type="hidden" name="} << k << %{" value="} << HTML.esc(v) << %{">}
+        end
+        io << %{<button type="submit">} << (@ctx.user_id == @query.user_id ? "Edit" : "Copy and edit") << "</button>"
         io << "</nav>"
       else
         io << %{\
@@ -410,6 +431,7 @@ module HTML
               rows=} << (@query.input.count('\n')+1).clamp(10,20) <<
               ">" << HTML.esc(@query.input) << %{</textarea>\
           <nav>}
+        tab.pre_header io if tab.responds_to? :pre_header
         tabs.each do |t|
           io << %{<button type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
           io << t.label << %{</button>}
@@ -492,7 +514,6 @@ server = HTTP::Server.new do |context|
     begin
       query = Query.new storage, $1
     rescue ex
-      pp!(ex)
       next not_found res
     end
     if query.vis == Query::Visibility::Private && query.user_id != ctx.user_id

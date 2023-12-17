@@ -52,11 +52,45 @@ nav :not(.tab) {
     margin-left: auto;
 }
 
+h2 {
+    display: inline;
+    padding-left: 10px;
+}
+summary {
+    cursor: pointer;
+    list-style-type: none;
+}
+summary::before {
+    content: '🞂';
+    position: absolute;
+    left: -15px;
+    font-family: monospace;
+}
+summary::-webkit-details-marker {
+    display: none;
+}
+details[open] summary::before {
+    content: '🞃';
+}
+details {
+    position: relative;
+    margin: 3px 0 10px 20px;
+}
+details pre {
+    margin: 0;
+}
+details[open] .ellipsis {
+    display: none;
+}
+
 fieldset {
     border: 0;
 }
-button {
+button, input[type=text], textarea {
     padding: 2px 5px;
+}
+table, pre {
+    margin: 3px 0 10px 10px;
 }
 
 table {
@@ -74,4 +108,8 @@ tr:nth-child(even) {
 }
 .int {
     text-align: right;
+}
+
+.hidden {
+    display: none;
 }
