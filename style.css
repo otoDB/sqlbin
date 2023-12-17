@@ -35,16 +35,20 @@ nav {
     display: flex;
     padding: 0px 10px;
 }
-nav button.tab {
+nav .tab {
     background: #ddd;
     padding: 3px 5px;
     border: 0;
     cursor: pointer;
+    color: #000;
+    text-decoration: none;
+    font-size: medium;
+    font-family: sans-serif;
 }
-nav button.tab:hover, nav button.sel {
+nav .tab:hover, nav .sel {
     background: #fff;
 }
-nav button:not(.tab) {
+nav :not(.tab) {
     margin-left: auto;
 }
 

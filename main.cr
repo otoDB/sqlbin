@@ -5,7 +5,6 @@ require "ini"
 require "db"
 require "pg"
 require "sqlite3"
-require "json"
 require "http/server"
 
 
@@ -107,7 +106,16 @@ class Storage
         sql = ?5, \
         params = ?6 \
       RETURNING id\
-    }, id, query.vis.value, user_id, query.title, query.input, query.stored_params.to_json).as(Int64)
+    }, id, query.vis.value, user_id, query.title, query.input, query.stored_params.to_s).as(Int64)
+  end
+
+  def load_query(id)
+    @db.query_one %{\
+      SELECT q.title, q.sql, q.params, q.visibility, q.user, u.name \
+        FROM queries q \
+        JOIN users u ON u.id = q.user \
+       WHERE q.id = ?}, id,
+      as: {title: String, sql: String, params: String, visibility: Int32, user_id: String, user_name: String}
   end
 end
 
@@ -115,9 +123,13 @@ storage = Storage.new config.storage
 
 
 class Query
-  getter input, analyze : Bool, title, vis
+  getter input, analyze, title, vis
 
-  @db : DB::Connection
+  # string when viewing, nil when editing
+  getter id : (Nil | String)
+  getter user_id : (Nil | String), user_name : (Nil | String)
+
+  @analyze = uninitialized Bool
   @columns : (Nil | Array(String))
   @intcolumns = [] of Bool
 
@@ -127,11 +139,26 @@ class Query
     Public
   end
 
-  def initialize(@db, params : URI::Params)
+  def initialize(params : URI::Params)
     @input = params["sql"]? || ""
-    @analyze = params.has_key? "analyze"
     @title = params["title"]? || ""
     @vis = (params["vis"]? || "").to_i?.try {|v| v >= 0 && v <= 2 ? Visibility.new v : Visibility::Public} || Visibility::Public
+    load_params params
+  end
+
+  def initialize(storage : Storage, @id : String)
+    q = storage.load_query id.to_u64(16).to_i64!
+    @title = q[:title]
+    @input = q[:sql]
+    @vis = Visibility.new q[:visibility]
+    @user_id = q[:user_id]
+    @user_name = q[:user_name]
+    load_params URI::Params.parse(q[:params])
+  end
+
+  # For query params shared between read-only and editable queries
+  private def load_params(params)
+    @analyze = params.has_key? "analyze"
   end
 
   def sql
@@ -145,9 +172,9 @@ class Query
   # - CREATE TEMPORARY VIEW: slower, prolly can't handle duplicate names, may have other limitations
   # - PREPARE + pg_prepared_statements: gives result *types* in version 16+, still no names
   # Why do I need the column names at all? See execute().
-  def columns
+  def columns(db)
     @columns || begin
-      q = @db.query("SELECT * FROM (#{sql}\n) x LIMIT 0").as(PG::ResultSet)
+      q = db.query("SELECT * FROM (#{sql}\n) x LIMIT 0").as(PG::ResultSet)
       @columns = q.column_names
       @intcolumns = q.column_names.map_with_index {|_, i| q.column_type(i).in?(Int16,Int32,Int64)}
       q.close
@@ -155,8 +182,8 @@ class Query
     end
   end
 
-  def column_int?(i)
-    columns
+  def column_int?(db, i)
+    columns db
     @intcolumns[i]
   end
 
@@ -167,27 +194,27 @@ class Query
   # binary protocol to fetch rows, which means formatting the results has
   # become our responsibility instead of Postgres', even though we can't
   # possibly be expected to do that for every possible type.
-  # TODO: Find a way to use the text protocol instead?
-  def execute
+  # TODO: Find a way to use the text protocol instead? Or perhaps COPY? (easier to cache, perhaps?)
+  def execute(db)
     q = String.build do |str|
       str << "SELECT"
-      columns.each_with_index do |c, i|
+      columns(db).each_with_index do |c, i|
         str << "," if i > 0
         str << " col_#{i}::text"
       end
       str << " FROM (#{sql}\n) x ("
-      columns.each_index do |i|
+      columns(db).each_index do |i|
         str << "," if i > 0
         str << " col_#{i}"
       end
       str << ")"
     end
-    @db.query q
+    db.query q
   end
 
-  def explain
+  def explain(db)
     String.build do |io|
-      @db.query_each("EXPLAIN #{@analyze ? "ANALYZE" : ""} #{sql}") do |r|
+      db.query_each("EXPLAIN #{@analyze ? "ANALYZE" : ""} #{sql}") do |r|
         io << r.read.to_s << "\n"
       end
     end
@@ -195,7 +222,7 @@ class Query
 
   # Fields stored in the "params" column
   def stored_params
-    p = Hash(String,String).new
+    p = URI::Params.new
     p["analyze"] = "1" if analyze
     p
   end
@@ -209,6 +236,7 @@ class Query
   end
 
   def save(ctx)
+    @title = "Unnamed" if @title == ""
     id = ctx.storage.save_query(self, ctx.user_id, ctx.user_name)
     sprintf "%08x", id.to_u64!
   end
@@ -232,22 +260,22 @@ module HTML
   end
 
   struct QueryTable
-    def initialize(@req : Context, @query : Query); end
+    def initialize(@ctx : Context, @query : Query); end
     def self.id; 't'; end
     def self.label; "Table"; end
     def to_s(io)
       return if @query.sql == ""
       begin
-        columns = @query.columns
+        columns = @query.columns @ctx.db
         t1 = Time.monotonic
-        q = @query.execute
+        q = @query.execute @ctx.db
         t2 = Time.monotonic
       rescue ex
         return HTML.sql_error io, ex
       end
       io << "<table><thead><tr>"
       columns.each_with_index do |c, i|
-        io << "<th" << (@query.column_int?(i) ? %{ class="int"} : "") << ">"
+        io << "<th" << (@query.column_int?(@ctx.db, i) ? %{ class="int"} : "") << ">"
         io << HTML.esc(c) << "</th>"
       end
       io << "</tr></thead>\
@@ -259,7 +287,7 @@ module HTML
         num += 1
         io << "\n<tr>"
         q.column_count.times do |i|
-          io << "<td" << (@query.column_int?(i) ? %{ class="int"} : "") << ">"
+          io << "<td" << (@query.column_int?(@ctx.db, i) ? %{ class="int"} : "") << ">"
           io << HTML.esc(q.read.to_s) << "</td>"
         end
         io << "</tr>"
@@ -271,14 +299,14 @@ module HTML
   end
 
   struct QueryExplain
-    def initialize(@req : Context, @query : Query); end
+    def initialize(@ctx : Context, @query : Query); end
     def self.id; 'e'; end
     def self.label; "Explain"; end
     def self.params; ["analyze"]; end
     def to_s(io)
       return if @query.sql == ""
       begin
-        res = @query.explain
+        res = @query.explain @ctx.db
       rescue ex
         HTML.sql_error io, ex
       end
@@ -287,13 +315,13 @@ module HTML
           <label><input type="checkbox" name="analyze" value="1"} << (@query.analyze ? " checked" : "") << %{>Analyze</label>\
           <br>\
           <button type="submit" name="tab" value="e">Update</button>\
-        </fieldset>\
-        <pre>} << res << "</pre>"
+        </fieldset>} if !@query.id
+      io << "<pre>" << res << "</pre>"
     end
   end
 
   struct QueryGraph
-    def initialize(@req : Context, @query : Query); end
+    def initialize(@ctx : Context, @query : Query); end
     def self.id; 'g'; end
     def self.label; "Graph"; end
     def to_s(io)
@@ -302,7 +330,7 @@ module HTML
   end
 
   struct QueryExport
-    def initialize(@req : Context, @query : Query); end
+    def initialize(@ctx : Context, @query : Query); end
     def self.id; 'x'; end
     def self.label; "Export"; end
     def to_s(io)
@@ -311,11 +339,12 @@ module HTML
   end
 
   struct QuerySave
-    def initialize(@req : Context, @query : Query); end
+    def initialize(@ctx : Context, @query : Query); end
     def self.id; 's'; end
     def self.label; "Save"; end
     def self.params; ["title","vis"]; end
     def to_s(io)
+      # BUG: The "Save" button is not the default form action; hitting enter while editing the title won't save.
       io << %{\
         <fieldset>
           Title: <input type="text" name="title" value="} << HTML.esc(@query.title) << %{">\
@@ -328,13 +357,13 @@ module HTML
             <option value="2"} << (@query.vis == Query::Visibility::Public   ? " selected" : "") << %{>Public</option>\
           </select>\
           <br>\
-          <button type="submit" formmethod="post" name="save" value="1">Save</button>\
+          <button type="submit" formaction="/" formmethod="post" name="save" value="1">Save</button>\
         </fieldset>}
     end
   end
 
   class Render
-    def initialize(@req : Context, @query : Query); end
+    def initialize(@ctx : Context, @query : Query); end
 
     def header(io)
       # This will be more dynamic in the future. The second part at least.
@@ -348,63 +377,81 @@ module HTML
           <li><a href="">About</a></li>\
         </menu>\
         <menu>\
-          <li>} << @req.user_name << %{</li>\
-          <li><a href="/~} << @req.user_id << %{">My queries</a></li>\
+          <li>} << @ctx.user_name << %{</li>\
+          <li><a href="/~} << @ctx.user_id << %{">My queries</a></li>\
         </menu>\
       </header>}
     end
 
     def main(io)
       tabs = [QueryTable, QueryExplain, QueryGraph, QueryExport, QuerySave]
-      tab = tabs.find(tabs[0]) {|t| t.id == @req.query_params["tab"]?.try(&.[0]?) }
+      tab = tabs.find(tabs[0]) {|t| t.id == @ctx.query_params["tab"]?.try(&.[0]?) }
       params = @query.form_params
-      io << %{\
-        <main>\
+      qid = @query.id
+      if qid
+        # TODO: Display user who submitted this
+        # TODO: Summarize SQL, it can be rather verbose when the interesting content is usually the data
+        io << %{\
+        <h2>} << HTML.esc(@query.title) << %{</h2>\
+        <pre>} << HTML.esc(@query.input) << %{</pre>\
+        <nav>}
+        tabs.each do |t|
+          next if t == QuerySave
+          next if t == QueryGraph # TODO: Display when a graph has been configured
+          io << %{<a href="/} << qid << (t == QueryTable ? "" : "/"+t.id) << %{"\
+            class="tab} << (t == tab ? " sel" : "") << %{">} << t.label << %{</a>}
+        end
+        io << %{<a href="/?tab=} << tab.id << "&sql=" << URI.encode_www_form(@query.input) << "&" << params << %{">Edit</a>}
+        io << "</nav>"
+      else
+        io << %{\
         <form>\
           <textarea placeholder="SQL goes here..." name="sql" \
               rows=} << (@query.input.count('\n')+1).clamp(10,20) <<
               ">" << HTML.esc(@query.input) << %{</textarea>\
           <nav>}
-      tabs.each do |t|
-        io << %{<button type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
-        io << t.label << %{</button>}
-        t.params.each do |p|
-          io << %{<input type="hidden" name="#{p}" value="#{params[p]}">} if params[p]?
-        end if t != tab && t.responds_to? :params
-      end
-      # TODO: "Copy & edit" button if this query is in view mode
-      if tab.in?(QueryTable, QueryExplain, QueryGraph)
-        io << %{<button type="submit" name="tab" value="} << tab.id << %{">Run</button>}
+        tabs.each do |t|
+          io << %{<button type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
+          io << t.label << %{</button>}
+          t.params.each do |p|
+            io << %{<input type="hidden" name="#{p}" value="#{params[p]}">} if params[p]?
+          end if t != tab && t.responds_to? :params
+        end
+        if tab.in?(QueryTable, QueryExplain, QueryGraph)
+          io << %{<button type="submit" name="tab" value="} << tab.id << %{">Run</button>}
+        end
       end
       io << "</nav>"
-      io << tab.new @req, @query
-      io << %{\
-        </form>
-        </main>}
+      io << tab.new @ctx, @query
+      io << "</form>" if qid == nil
+      io << "</main>"
     end
 
     def to_s(io)
+      io.content_type = "text/html; charset=utf8"
+      io.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
       io << %{\
         <!DOCTYPE html>\
         <html>\
         <head>\
           <link href="} << CSS_PATH << %{" rel="stylesheet">\
-          <title>New query</title>\
+          <title>} << (@query.id ? @query.title : "New query") << %{</title>\
         </head>\
         <body>}
       header io
+      io << "<main>"
       main io
-      io << "</body></html>"
+      io << "<main></body></html>"
     end
   end
 end
 
 
 class Context
-  getter config, req, storage
+  getter config, db, storage, req
   getter user_id : String, user_name : String
 
-  def initialize(@config : Conf, @storage : Storage, @req : HTTP::Request)
+  def initialize(@config : Conf, @db : DB::Database, @storage : Storage, @req : HTTP::Request)
     @user_id   = config.id_header  .try {|h| @req.headers[h]? || config.id_anon  } || config.id_anon
     @user_name = config.name_header.try {|h| @req.headers[h]? || config.name_anon} || config.name_anon
     storage.update_user user_id, user_name
@@ -415,8 +462,15 @@ class Context
   end
 end
 
+def not_found(res)
+  res.status = HTTP::Status::NOT_FOUND
+  res.content_type = "text/plain"
+  res << "404 Page Not Found"
+end
+
 server = HTTP::Server.new do |context|
   req, res = context.request, context.response
+  ctx = Context.new config, db, storage, req
   puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
   if req.path == "/robots.txt"
     res.content_type = "text/plain"
@@ -426,25 +480,31 @@ server = HTTP::Server.new do |context|
     res.headers["Cache-Control"] = "max-age=31536000"
     res.headers["Content-Encoding"] = "gzip"
     res.print CSS_BODY
+  elsif req.path == "/" && req.method == "POST"
+    query = Query.new req.form_params
+    id = query.save ctx
+    res.status = HTTP::Status::SEE_OTHER
+    res.headers["Location"] = "/#{id}"
   elsif req.path == "/"
-    db.using_connection do |conn|
-      ctx = Context.new config, storage, req
-      if req.method == "POST"
-        query = Query.new conn, req.form_params
-        id = query.save ctx
-        res.status = HTTP::Status::SEE_OTHER
-        res.headers["Location"] = "/query/#{id}"
-      else
-        query = Query.new conn, ctx.query_params
-        res.content_type = "text/html; charset=utf8"
-        res.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
-        res << HTML::Render.new ctx, query
-      end
+    query = Query.new ctx.query_params
+    res << HTML::Render.new ctx, query
+  elsif req.path =~ /^\/([0-9a-f]{16})(?:\/([tegx]))?$/
+    begin
+      query = Query.new storage, $1
+    rescue ex
+      pp!(ex)
+      next not_found res
+    end
+    if query.vis == Query::Visibility::Private && query.user_id != ctx.user_id
+      res.status = HTTP::Status::FORBIDDEN
+      res.content_type = "text/plain"
+      res << "This query is marked as private"
+    else
+      req.query_params["tab"] = $2 if $2?
+      res << HTML::Render.new ctx, query
     end
   else
-    res.status = HTTP::Status::NOT_FOUND
-    res.content_type = "text/plain"
-    res << "404 Page Not Found"
+    not_found res
   end
 end
 
