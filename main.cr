@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 require "option_parser"
 require "ini"
+require "csv"
 require "db"
 require "pg"
 require "sqlite3"
 require "http/server"
+require "compress/gzip"
+require "digest/sha256"
 
 
 CSS_BODY = {{ `gzip -nc style.css`.stringify }}
@@ -27,6 +30,7 @@ class Conf
   getter db : String, storage : String, bind
   getter id_anon, name_anon
   getter id_header : (String|Nil), name_header : (String|Nil)
+  getter min_query_time : Float32, check_interval : Int32, max_age : Int32
 
   def initialize(path)
     conf = INI.parse File.open path
@@ -40,6 +44,11 @@ class Conf
     @name_anon = user["name_anon"]? || "Anonymous"
     @id_header = user["id_header"]?
     @name_header = user["name_header"]?
+
+    cache = conf["cache"]? || {} of String => String
+    @min_query_time = (cache["min_query_time"]? || "0.05").to_f32? || raise "Invalid value for cache.min_query_time"
+    @check_interval = (cache["check_interval"]? || "1800").to_i32? || raise "Invalid value for cache.check_interval"
+    @max_age = (cache["max_age"]? || "3600").to_i32? || raise "Invalid value for cache.max_age"
   end
 end
 
@@ -66,6 +75,7 @@ class Storage
   private def init_schema
     ver = @db.scalar("PRAGMA user_version").as(Int64)
     if ver == 0
+      puts "[storage] Initializing new database at #{@path}"
       @db.exec <<-SQL
       CREATE TABLE users (
         id     text PRIMARY KEY,
@@ -117,6 +127,118 @@ class Storage
        WHERE q.id = ?}, id,
       as: {title: String, sql: String, params: String, visibility: Int32, user_id: String, user_name: String}
   end
+
+  class Cache < IO
+    getter writer, cancelled
+
+    def initialize(@writer : Bool, @fd : File)
+      @gzip = @writer ? Compress::Gzip::Writer.new fd, 3 : Compress::Gzip::Reader.new fd
+      @cancelled = false
+    end
+
+    def flush
+      @gzip.flush
+    end
+
+    def close
+      @gzip.close
+    end
+
+    def write(slice : Bytes) : Nil
+      @gzip.write(slice)
+    end
+
+    def read(slice : Bytes) : Int32
+      @gzip.read(slice)
+    end
+
+    def cancel
+      @gzip.close
+      @fd.truncate 0
+      @cancelled = true
+    end
+  end
+
+  # Open a cache file, yields with an IO object.
+  # If .writer is false, then the cache already exists and the IO can be read
+  # from, otherwise the cache has just been created and the IO should be
+  # written to.  This approach attempts to avoid the thundering herd problem
+  # with locks, letting any concurrent readers wait until the write is done.
+  # Not quite perfect, though:
+  # - If the writer doesn't complete the write for some reason, without
+  #   cancelling or raising an error, readers will end up with an incomplete
+  #   cache file. This persists until the cache expires.
+  # - There's a race condition on checking whether this instance is the writer,
+  #   there is a tiny chance that multiple processes will write the same cache.
+  #   Not a problem in terms of correctness, just not great for performance.
+  # Cache files are transparently compressed. The writer can call .cancel at
+  # any time to drop this cache file.
+  def with_cache(id)
+    fn = "#{@path}/cache/#{Digest::SHA256.new.update(id).hexfinal[0..16]}"
+    # Properly fixing the race conditions requires O_EXCL, https://github.com/crystal-lang/crystal/issues/7857
+    10.times do
+      # Read attempt.
+      begin
+        rd = File.new fn, "r"
+      rescue
+      else
+        rd.flock_shared
+        # It's possible that we obtain this read lock before the writer got
+        # their exclusive lock, or that the writer has crashed and didn't write
+        # anything.  In both cases we're reading an empty file, which is not
+        # useful, so close and continue.
+        # (Note: a properly written empty cache will still have a gzip header)
+        if rd.size == 0
+          rd.close
+        else
+          res = yield Cache.new false, rd
+          rd.close
+          return res
+        end
+      end
+
+      wr = File.open(fn, "w")
+      # If we can't get an exclusive lock without blocking, something happened:
+      # - Another writer is active, in which case we can just go back and read the file.
+      # - Or a reader opened the file and locked for reading before we could write anything.
+      begin
+        wr.flock_exclusive blocking: false
+      rescue
+        next
+      end
+      begin
+        io = Cache.new true, wr
+        res = yield io
+        io.close
+      rescue ex
+        wr.truncate 0
+        raise ex
+      ensure
+        wr.close
+      end
+      return res
+    end
+    raise "Unable to open '#{fn}' after 10 attempts"
+  end
+
+  def cache_cleanup(max_age)
+    t1 = Time.monotonic
+    oldest = Time.utc - max_age
+    num, size = 0, 0
+    Dir.glob("#{@path}/cache/?????????????????") do |fn|
+      begin
+        nfo = File.info(fn)
+        if nfo.modification_time < oldest
+          size += nfo.size
+          num += 1
+          File.delete fn
+        end
+      rescue ex
+        puts "Error deleting '#{fn}': #{ex.message}"
+      end
+    end
+    puts "[cache] Cleaned up #{num} files and #{size} bytes in #{(Time.monotonic-t1).total_seconds} seconds"
+  end
 end
 
 storage = Storage.new config.storage
@@ -130,14 +252,15 @@ class Query
   getter user_id : (Nil | String), user_name : (Nil | String)
 
   @analyze = uninitialized Bool
-  @columns : (Nil | Array(String))
-  @intcolumns = [] of Bool
+  @columns : (Nil | Array(Column))
 
   enum Visibility
     Private
     Unlisted
     Public
   end
+
+  record Column, name : String, int : Bool
 
   def initialize(params : URI::Params)
     @input = params["sql"]? || ""
@@ -175,47 +298,81 @@ class Query
   def columns(db)
     @columns || begin
       q = db.query("SELECT * FROM (#{sql}\n) x LIMIT 0").as(PG::ResultSet)
-      @columns = q.column_names
-      @intcolumns = q.column_names.map_with_index {|_, i| q.column_type(i).in?(Int16,Int32,Int64)}
+      @columns = q.column_names.map_with_index do |n, i|
+        Column.new n, q.column_type(i).in?(Int16,Int32,Int64)
+      end
       q.close
       @columns.not_nil!
     end
   end
 
-  def column_int?(db, i)
-    columns db
-    @intcolumns[i]
-  end
-
-  # Run the query and return a ResultSet.
-  # The column names of the ResultSet should be ignored, use @columns instead.
+  # Execute the query and yield for each row.
   #
   # We have to cast the query columns to 'text' because crystal-pg uses the
   # binary protocol to fetch rows, which means formatting the results has
   # become our responsibility instead of Postgres', even though we can't
   # possibly be expected to do that for every possible type.
   # TODO: Find a way to use the text protocol instead? Or perhaps COPY? (easier to cache, perhaps?)
-  def execute(db)
+  def execute(ctx)
     q = String.build do |str|
       str << "SELECT"
-      columns(db).each_with_index do |c, i|
+      columns(ctx.db).each_index do |i|
         str << "," if i > 0
         str << " col_#{i}::text"
       end
       str << " FROM (#{sql}\n) x ("
-      columns(db).each_index do |i|
+      columns(ctx.db).each_index do |i|
         str << "," if i > 0
         str << " col_#{i}"
       end
       str << ")"
     end
-    db.query q
+    ctx.storage.with_cache("select:#{sql}") do |io|
+      if io.writer
+        csv = CSV::Builder.new io
+        t1 = Time.monotonic
+        res = ctx.db.query q
+        # Silly edge case: the timer is checked on receiving the first row,
+        # which means queries returning 0 rows are always cached.
+        res.each do
+          row = Array(String).new res.column_count
+          res.column_count.times { row << res.read.to_s }
+          if t1
+            if (Time.monotonic-t1).total_seconds < ctx.config.min_query_time
+              csv = nil
+              io.cancel
+            end
+            t1 = nil
+          end
+          csv.row row if csv
+          yield row
+        end
+        res.close
+      else
+        csv = CSV::Parser.new io
+        csv.each_row {|row| yield row}
+      end
+      !io.writer
+    end
   end
 
-  def explain(db)
+  def internal_explain(db)
     String.build do |io|
       db.query_each("EXPLAIN #{@analyze ? "ANALYZE" : ""} #{sql}") do |r|
         io << r.read.to_s << "\n"
+      end
+    end
+  end
+
+  def explain(ctx)
+    return internal_explain ctx.db if !@analyze
+    ctx.storage.with_cache("explain:#{sql}") do |io|
+      if io.writer
+        res = internal_explain ctx.db
+        io << res
+        res
+      else
+        io.gets_to_end
       end
     end
   end
@@ -265,36 +422,39 @@ module HTML
     def self.label; "Table"; end
     def to_s(io)
       return if @query.sql == ""
-      begin
-        columns = @query.columns @ctx.db
-        t1 = Time.monotonic
-        q = @query.execute @ctx.db
-        t2 = Time.monotonic
-      rescue ex
-        return HTML.sql_error io, ex
-      end
-      io << "<table><thead><tr>"
-      columns.each_with_index do |c, i|
-        io << "<th" << (@query.column_int?(@ctx.db, i) ? %{ class="int"} : "") << ">"
-        io << HTML.esc(c) << "</th>"
-      end
-      io << "</tr></thead>\
-             <tbody>"
-      num = 0
       # TODO: Max rows limit or something
       # TODO: Format URLs, insert <br>'s for multiline values, summarize large columns?
-      q.each do
+      num = 0
+      t1 = Time.monotonic
+      columns = @query.columns @ctx.db
+      cached = @query.execute(@ctx) do |row|
+        if num == 0
+          io << "<table><thead><tr>"
+          columns.each do |c|
+            io << "<th" << (c.int ? %{ class="int"} : "") << ">"
+            io << HTML.esc(c.name) << "</th>"
+          end
+          io << "</tr></thead><tbody>"
+        end
         num += 1
         io << "\n<tr>"
-        q.column_count.times do |i|
-          io << "<td" << (@query.column_int?(@ctx.db, i) ? %{ class="int"} : "") << ">"
-          io << HTML.esc(q.read.to_s) << "</td>"
+        row.each_with_index do |v, i|
+          io << "<td" << (columns[i].int ? %{ class="int"} : "") << ">"
+          io << HTML.esc(v)
+          io << "</td>"
         end
         io << "</tr>"
       end
-      q.close
       io << "\n</tbody></table>"
-      io << "<p>" << num << " results in " << (t2-t1).total_seconds << " seconds.</p>"
+      io << "<p>" << num << " results"
+      if cached
+        io << " (cached)"
+      else
+        io << " in " << (Time.monotonic - t1).total_seconds << " seconds."
+      end
+      io << "</p>"
+    rescue ex : PQ::PQError
+      return HTML.sql_error io, ex
     end
   end
 
@@ -306,7 +466,7 @@ module HTML
     def to_s(io)
       return if @query.sql == ""
       begin
-        res = @query.explain @ctx.db
+        res = @query.explain @ctx
       rescue ex
         HTML.sql_error io, ex
       end
@@ -449,9 +609,15 @@ module HTML
       io << "</main>"
     end
 
-    def to_s(io)
-      io.content_type = "text/html; charset=utf8"
-      io.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+    def write(res)
+      res.content_type = "text/html; charset=utf8"
+      res.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+      if @ctx.req.headers["Accept-Encoding"]?.try {|v| v =~ /gzip/}
+        res.headers["Content-Encoding"] = "gzip"
+        io = Compress::Gzip::Writer.new res, 3
+      else
+        io = res
+      end
       io << %{\
         <!DOCTYPE html>\
         <html>\
@@ -463,7 +629,8 @@ module HTML
       header io
       io << "<main>"
       main io
-      io << "<main></body></html>"
+      io << "</main></body></html>"
+      io.close
     end
   end
 end
@@ -509,7 +676,7 @@ server = HTTP::Server.new do |context|
     res.headers["Location"] = "/#{id}"
   elsif req.path == "/"
     query = Query.new ctx.query_params
-    res << HTML::Render.new ctx, query
+    HTML::Render.new(ctx, query).write res
   elsif req.path =~ /^\/([0-9a-f]{16})(?:\/([tegx]))?$/
     begin
       query = Query.new storage, $1
@@ -522,10 +689,18 @@ server = HTTP::Server.new do |context|
       res << "This query is marked as private"
     else
       req.query_params["tab"] = $2 if $2?
-      res << HTML::Render.new ctx, query
+      HTML::Render.new(ctx, query).write res
     end
   else
     not_found res
+  end
+end
+
+spawn do
+  sleep 1.minute
+  loop do
+    storage.cache_cleanup config.max_age.seconds
+    sleep config.check_interval
   end
 end
 
