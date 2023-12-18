@@ -3,7 +3,7 @@
 * {
     margin: 0;
     padding: 0;
-    box-sizing: border-box:
+    box-sizing: border-box;
 }
 body {
     display: flex;
@@ -85,10 +85,22 @@ details[open] .ellipsis {
 
 fieldset {
     border: 0;
+    margin: 0 0 5px 0;
+    display: block;
 }
-button, input[type=text], textarea {
+fieldset.form {
+    margin: 5px 0 5px 120px;
+}
+fieldset.form label {
+    display: block;
+    float: left;
+    margin-left: -110px;
+    width: 110px;
+}
+button, input[type=text], textarea, select {
     padding: 2px 5px;
 }
+#save, #title { width: 400px }
 table, pre {
     margin: 3px 0 10px 10px;
 }

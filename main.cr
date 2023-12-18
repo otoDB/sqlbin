@@ -91,8 +91,7 @@ class Storage
         user       text NOT NULL REFERENCES users(id),
         title      text NOT NULL,
         sql        text NOT NULL,
-        params     text NOT NULL,
-        UNIQUE (user, title)
+        params     text NOT NULL
       ) STRICT
       SQL
       ver += 1
@@ -106,26 +105,43 @@ class Storage
 
   def save_query(query, user_id, user_name)
     @db.exec "INSERT INTO users (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", user_id, user_name
-    id = Random::Secure.rand(Int64)
+    id = query.save || Random::Secure.rand(Int64)
+    # XXX: While the WHERE clause below will prevent users from overwriting
+    # each other's queries, this code still allows someone to save a query
+    # with a chosen, non-random, ID. Not really a problem, I guess?
     @db.scalar(%{\
       INSERT INTO queries (id, visibility, user, title, sql, params) \
                    VALUES (?1, ?2,         ?3,   ?4,    ?5,  ?6) \
-      ON CONFLICT (user, title) DO UPDATE SET \
+      ON CONFLICT (id) DO UPDATE SET \
         updated = unixepoch('now'), \
         visibility = ?2, \
+        title = ?4, \
         sql = ?5, \
-        params = ?6 \
+        params = ?6
+      WHERE user = ?3
       RETURNING id\
     }, id, query.vis.value, user_id, query.title, query.input, query.stored_params.to_s).as(Int64)
   end
 
   def load_query(id)
     @db.query_one %{\
-      SELECT q.title, q.sql, q.params, q.visibility, q.user, u.name \
+      SELECT q.title, q.sql, q.params, q.visibility, q.user, q.created, q.updated, u.name \
         FROM queries q \
         JOIN users u ON u.id = q.user \
        WHERE q.id = ?}, id,
-      as: {title: String, sql: String, params: String, visibility: Int32, user_id: String, user_name: String}
+      as: {title: String, sql: String, params: String, visibility: Int32, user_id: String, created: Int64, updated: Int64, user_name: String}
+  end
+
+  def queries(user : (String | Nil) = nil, limit : Int = 100_000, offset : Int = 0)
+    @db.query_each(%{\
+      SELECT q.id, q.title, q.created, q.updated, q.user, u.name
+        FROM queries q
+        JOIN users u ON u.id = q.user
+       WHERE (#{user ? "q.user = ?" : "1=1 or ?"})
+       ORDER BY q.updated DESC
+       LIMIT ? OFFSET ?}, user, limit, offset) do |row|
+      yield row.read id: Int64, title: String, created: Int64, updated: Int64, user_id: String, user_name: String
+    end
   end
 
   class Cache < IO
@@ -134,10 +150,6 @@ class Storage
     def initialize(@writer : Bool, @fd : File)
       @gzip = @writer ? Compress::Gzip::Writer.new fd, 3 : Compress::Gzip::Reader.new fd
       @cancelled = false
-    end
-
-    def flush
-      @gzip.flush
     end
 
     def close
@@ -174,7 +186,7 @@ class Storage
   # Cache files are transparently compressed. The writer can call .cancel at
   # any time to drop this cache file.
   def with_cache(id)
-    fn = "#{@path}/cache/#{Digest::SHA256.new.update(id).hexfinal[0..16]}"
+    fn = "#{@path}/cache/#{Digest::SHA256.new.update(id).hexfinal[0..31]}"
     # Properly fixing the race conditions requires O_EXCL, https://github.com/crystal-lang/crystal/issues/7857
     10.times do
       # Read attempt.
@@ -225,7 +237,7 @@ class Storage
     t1 = Time.monotonic
     oldest = Time.utc - max_age
     num, size = 0, 0
-    Dir.glob("#{@path}/cache/?????????????????") do |fn|
+    Dir.glob("#{@path}/cache/??????????????????????????????????") do |fn|
       begin
         nfo = File.info(fn)
         if nfo.modification_time < oldest
@@ -245,10 +257,10 @@ storage = Storage.new config.storage
 
 
 class Query
-  getter input, analyze, title, vis
+  getter input, analyze, title, vis, save : (Nil | Int64)
 
   # string when viewing, nil when editing
-  getter id : (Nil | String)
+  getter id : (Nil | String), created : (Nil | Time), updated : (Nil | Time)
   getter user_id : (Nil | String), user_name : (Nil | String)
 
   @analyze = uninitialized Bool
@@ -262,20 +274,37 @@ class Query
 
   record Column, name : String, int : Bool
 
+  def self.id_to_i(id : String) Int64
+    id.to_u64(16).to_i64!
+  end
+
+  def self.id_to_i?(id : String) (Nil | Int64)
+    id =~ /^[0-9a-f]{16}$/ ? Query.id_to_i id : nil
+  end
+
+  def self.id_to_s(id : Int64) String
+    sprintf "%016x", id.to_u64!
+  end
+
   def initialize(params : URI::Params)
     @input = params["sql"]? || ""
     @title = params["title"]? || ""
     @vis = (params["vis"]? || "").to_i?.try {|v| v >= 0 && v <= 2 ? Visibility.new v : Visibility::Public} || Visibility::Public
+    @save = params["save"]?.try {|v| Query.id_to_i? v}
     load_params params
   end
 
-  def initialize(storage : Storage, @id : String)
-    q = storage.load_query id.to_u64(16).to_i64!
+  def initialize(storage : Storage, id : String)
+    q = storage.load_query Query.id_to_i id
+    @id = id
+    @save = Query.id_to_i id
     @title = q[:title]
     @input = q[:sql]
     @vis = Visibility.new q[:visibility]
     @user_id = q[:user_id]
     @user_name = q[:user_name]
+    @created = Time.unix q[:created]
+    @updated = Time.unix q[:updated]
     load_params URI::Params.parse(q[:params])
   end
 
@@ -389,13 +418,13 @@ class Query
     p = stored_params
     p["vis"] = vis.value.to_s if vis != Visibility::Public
     p["title"] = title if title != ""
+    save.try {|s| p["save"] = Query.id_to_s s}
     p
   end
 
   def save(ctx)
     @title = "Unnamed" if @title == ""
-    id = ctx.storage.save_query(self, ctx.user_id, ctx.user_name)
-    sprintf "%016x", id.to_u64!
+    Query.id_to_s ctx.storage.save_query self, ctx.user_id, ctx.user_name
   end
 end
 
@@ -502,27 +531,47 @@ module HTML
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 's'; end
     def self.label; "Save"; end
-    def self.params; ["title","vis"]; end
+    def self.params; ["title","vis","save"]; end
     def self.pre_header(io)
       # Need to ensure that the first submit button in the form is our save button,
       # otherwise hitting the enter key in an input won't save.
-      io << %{<button class="hidden" type="submit" formaction="/" formmethod="post" name="save" value="1"></button>}
+      io << %{<button class="hidden" type="submit" formmethod="post"></button>}
     end
     def to_s(io)
-      # TODO: <select> to indicate which query to overwrite instead.
+      io << %{<fieldset class="form">\
+        <fieldset>\
+          <label for="save">Action</label>\
+          <select id="save" name="save">\
+            <option value="">New</option>}
+      has_q = false
+      @ctx.storage.queries(user: @ctx.user_id) do |q|
+        unless has_q
+          io << %{<optgroup label="Overwrite existing query">}
+          has_q = true
+        end
+        io << %{<option value="} << Query.id_to_s(q[:id]) << %{"}
+        io << " selected" if @query.save ? q[:id] == @query.save : q[:title] == @ctx.query_params["title"]?
+        io << ">" << HTML.esc(q[:title]) << "</option>"
+      end
+      io << "</optgroup>" if has_q
       io << %{\
-        <fieldset>
-          Title: <input type="text" name="title" value="} << HTML.esc(@query.title) << %{">\
-          <br>
-          If you already have a saved query with the this title, it will be overwritten.\
-          <br>\
-          Visibility: <select name="vis">\
+          </select>\
+        </fieldset>\
+        <fieldset>\
+          <label for="title">Title</label>\
+          <input type="text" id="title" name="title" value="} << HTML.esc(@query.title) << %{">\
+        </fieldset>\
+        <fieldset>\
+          <label for="vis">Visibility</label>\
+          <select id="vis" name="vis">\
             <option value="0"} << (@query.vis == Query::Visibility::Private  ? " selected" : "") << %{>Private</option>\
             <option value="1"} << (@query.vis == Query::Visibility::Unlisted ? " selected" : "") << %{>Unlisted</option>\
             <option value="2"} << (@query.vis == Query::Visibility::Public   ? " selected" : "") << %{>Public</option>\
           </select>\
-          <br>\
-          <button type="submit" formaction="/" formmethod="post" name="save" value="1">Save</button>\
+        </fieldset>\
+        <fieldset>\
+          <button type="submit" formmethod="post">Save</button>\
+        </fieldset>\
         </fieldset>}
     end
   end
@@ -556,7 +605,10 @@ module HTML
       if qid
         io << %{\
           <h2>} << HTML.esc(@query.title) << %{</h2> \
-          by <a href="/~} << HTML.esc(@query.user_id||"") << %{">} << HTML.esc(@query.user_name||"") << %{</a>}
+          by <a href="/~} << HTML.esc(@query.user_id||"") << %{">} << HTML.esc(@query.user_name||"") << %{</a> \
+          <small>created } << @query.created.not_nil!.to_s("%F")
+        io << " last modified " << @query.updated.not_nil!.to_s("%F") if @query.created.not_nil!.date != @query.updated.not_nil!.date
+        io << "</small>"
         if @query.input.count('\n') > 4
           io << %{
             <details>\
