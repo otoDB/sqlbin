@@ -24,7 +24,7 @@ header menu:last-child {
     margin-left: auto;
 }
 header li {
-    margin-left: 10px;
+    margin: 0 0 5px 10px;
 }
 
 textarea {
@@ -83,6 +83,9 @@ details[open] .ellipsis {
     display: none;
 }
 
+nav form {
+    display: inline-block;
+}
 fieldset {
     border: 0;
     margin: 0 0 5px 0;

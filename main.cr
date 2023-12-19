@@ -137,6 +137,10 @@ class Storage
       as: {title: String, sql: String, params: String, visibility: Int32, user_id: String, created: Int64, updated: Int64, user_name: String}
   end
 
+  def delete_query(id)
+    @db.exec "DELETE FROM queries WHERE id = ?1", id
+  end
+
   private def internal_queries(sel : String, order : String? = nil, visibility : Int32? = nil, user : String? = nil, search : String? = nil, limit : Int? = nil, offset : Int? = nil)
     @db.query "\
       SELECT #{sel} \
@@ -592,13 +596,27 @@ module HTML
     end
   end
 
+  struct QueryDelete
+    def initialize(@ctx : Context, @query : Query); end
+    def self.id; 'd'; end
+    def to_s(io)
+      return if @query.user_id != @ctx.user_id
+      io << %{\
+        <h1>Delete query</h1>\
+        <form method="POST" action="/delete">\
+        <p>Are you sure?</p>\
+        <p><button type="submit" name="delete" value="} << @query.id << %{">Yes, please delete this query.</button></p>\
+        </form>}
+    end
+  end
+
   struct QueryPage
     def initialize(@ctx : Context, @query : Query); end
     def title
       @query.id ? @query.title : "New query"
     end
     def to_s(io)
-      tabs = [QueryTable, QueryExplain, QueryGraph, QueryExport, QuerySave]
+      tabs = [QueryTable, QueryExplain, QueryGraph, QueryExport, QuerySave, QueryDelete]
       tab = tabs.find(tabs[0]) {|t| t.id == @ctx.query_params["tab"]?.try(&.[0]?) }
       params = @query.form_params
       qid = @query.id
@@ -623,10 +641,15 @@ module HTML
         end
         io << "<nav>"
         tabs.each do |t|
+          next if !t.responds_to? :label
           next if t == QuerySave
           next if t == QueryGraph # TODO: Display when a graph has been configured
           io << %{<a href="/} << qid << (t == QueryTable ? "" : "/"+t.id) << %{"\
             class="tab} << (t == tab ? " sel" : "") << %{">} << t.label << %{</a>}
+        end
+        io << "<div>"
+        if @ctx.user_id == @query.user_id
+          io << %{<form action="/} << @query.id << %{/d"><button type="submit">Delete</button></form>}
         end
         io << %{<form action="/">\
           <input type="hidden" name="sql" value="} << HTML.esc(@query.input) << %{">\
@@ -635,7 +658,7 @@ module HTML
           io << %{<input type="hidden" name="} << k << %{" value="} << HTML.esc(v) << %{">}
         end
         io << %{<button type="submit">} << (@ctx.user_id == @query.user_id ? "Edit" : "Copy and edit") << "</button>"
-        io << "</nav>"
+        io << "</form></div></nav>"
       else
         io << %{\
         <form>\
@@ -645,6 +668,7 @@ module HTML
           <nav>}
         tab.pre_header io if tab.responds_to? :pre_header
         tabs.each do |t|
+          next if !t.responds_to? :label
           io << %{<button type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
           io << t.label << %{</button>}
           t.params.each do |p|
@@ -841,7 +865,7 @@ server = HTTP::Server.new do |context|
   elsif req.path == "/"
     query = Query.new ctx.query_params
     HTML::Render.new(ctx, HTML::QueryPage.new ctx, query).write res
-  elsif req.path =~ /^\/([0-9a-f]{16})(?:\/([tegx]))?$/
+  elsif req.path =~ /^\/([0-9a-f]{16})(?:\/([tegxd]))?$/
     begin
       query = Query.new storage, $1
     rescue ex
@@ -854,6 +878,21 @@ server = HTTP::Server.new do |context|
     else
       req.query_params["tab"] = $2 if $2?
       HTML::Render.new(ctx, HTML::QueryPage.new ctx, query).write res
+    end
+  elsif req.path == "/delete" && req.method == "POST"
+    begin
+      query = Query.new storage, req.form_params["delete"]
+    rescue ex
+      next not_found res
+    end
+    if query.user_id == ctx.user_id
+      storage.delete_query Query.id_to_i query.id.not_nil!
+      res.status = HTTP::Status::SEE_OTHER
+      res.headers["Location"] = "/~#{query.user_id}"
+    else
+      res.status = HTTP::Status::FORBIDDEN
+      res.content_type = "text/plain"
+      res << "This is not your query"
     end
   elsif req.path == "/browse"
     HTML::Render.new(ctx, HTML::BrowsePage.new ctx).write res
