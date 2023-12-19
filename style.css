@@ -101,8 +101,8 @@ button, input[type=text], textarea, select {
     padding: 2px 5px;
 }
 #save, #title { width: 400px }
-table, pre, fieldset.tableopts {
-    margin: 3px 0 10px 10px;
+table, pre, fieldset.tableopts, p {
+    margin: 5px 0 10px 10px;
 }
 
 table {

@@ -281,13 +281,12 @@ storage = Storage.new config.storage
 
 
 class Query
-  getter input, analyze, title, vis, save : Int64?
+  getter input, title, vis, save : Int64?
 
   # string when viewing, nil when editing
   getter id : String?, created : Time?, updated : Time?
   getter user_id : String?, user_name : String?
 
-  @analyze = uninitialized Bool
   @columns : Array(Column)?
 
   enum Visibility
@@ -334,7 +333,7 @@ class Query
 
   # For query params shared between read-only and editable queries
   private def load_params(params)
-    @analyze = params.has_key? "analyze"
+    # (None currently)
   end
 
   def sql
@@ -410,15 +409,17 @@ class Query
   end
 
   def internal_explain(db)
-    String.build do |io|
-      db.query_each("EXPLAIN #{@analyze ? "ANALYZE" : ""} #{sql}") do |r|
-        io << r.read.to_s << "\n"
-      end
+    # ANALYZE can time-out, hence the fallback to plain EXPLAIN.
+    begin
+      db.query_all("EXPLAIN ANALYZE #{sql}", as: {String}).join("\n")
+    rescue ex
+      %{# EXPLAIN ANALYZE failed: #{ex.message}\n\
+        # Output below is from EXPLAIN without ANALYZE\n\n\
+      } + db.query_all("EXPLAIN #{sql}", as: {String}).join("\n")
     end
   end
 
   def explain(ctx)
-    return internal_explain ctx.db if !@analyze
     ctx.storage.with_cache("explain:#{sql}") do |io|
       if io.writer
         res = internal_explain ctx.db
@@ -433,7 +434,7 @@ class Query
   # Fields stored in the "params" column
   def stored_params
     p = URI::Params.new
-    p["analyze"] = "1" if analyze
+    # (None currently)
     p
   end
 
@@ -514,7 +515,6 @@ module HTML
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 'e'; end
     def self.label; "Explain"; end
-    def self.params; ["analyze"]; end
     def to_s(io)
       return if @query.sql == ""
       begin
@@ -522,12 +522,6 @@ module HTML
       rescue ex
         HTML.sql_error io, ex
       end
-      io << %{\
-        <fieldset>\
-          <label><input type="checkbox" name="analyze" value="1"} << (@query.analyze ? " checked" : "") << %{>Analyze</label>\
-          <br>\
-          <button type="submit" name="tab" value="e">Update</button>\
-        </fieldset>} if !@query.id
       io << "<pre>" << res << "</pre>"
     end
   end
@@ -611,8 +605,8 @@ module HTML
       if qid
         io << %{\
           <h2>} << HTML.esc(@query.title) << %{</h2> \
-          by <a href="/~} << HTML.esc(@query.user_id||"") << %{">} << HTML.esc(@query.user_name||"") << %{</a> \
-          <small>created } << @query.created.not_nil!.to_s("%F")
+          <small>by <a href="/~} << HTML.esc(@query.user_id||"") << %{">} << HTML.esc(@query.user_name||"") << %{</a> \
+          on } << @query.created.not_nil!.to_s("%F")
         io << " last modified " << @query.updated.not_nil!.to_s("%F") if @query.created.not_nil!.date != @query.updated.not_nil!.date
         io << "</small>"
         if @query.input.count('\n') > 4
