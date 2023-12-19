@@ -30,7 +30,8 @@ class Conf
   getter db : String, storage : String, bind
   getter id_anon, name_anon
   getter id_header : String?, name_header : String?
-  getter min_query_time : Float32, check_interval : Int32, max_age : Int32
+  getter min_query_time : Float32, check_interval : UInt32, max_age : UInt32
+  getter max_table_rows : UInt32, queries_per_page : UInt32
 
   def initialize(path)
     conf = INI.parse File.open path
@@ -47,8 +48,12 @@ class Conf
 
     cache = conf["cache"]? || {} of String => String
     @min_query_time = (cache["min_query_time"]? || "0.05").to_f32? || raise "Invalid value for cache.min_query_time"
-    @check_interval = (cache["check_interval"]? || "1800").to_i32? || raise "Invalid value for cache.check_interval"
-    @max_age = (cache["max_age"]? || "3600").to_i32? || raise "Invalid value for cache.max_age"
+    @check_interval = (cache["check_interval"]? || "1800").to_u32? || raise "Invalid value for cache.check_interval"
+    @max_age = (cache["max_age"]? || "3600").to_u32? || raise "Invalid value for cache.max_age"
+
+    ui = conf["ui"]? || {} of String => String
+    @max_table_rows = (ui["max_table_rows"]? || "10000").to_u32? || raise "Invalid value for ui.max_table_rows"
+    @queries_per_page = (ui["queries_per_page"]? || "100").to_u32? || raise "Invalid value for ui.queries_per_page"
   end
 end
 
@@ -141,7 +146,7 @@ class Storage
     @db.exec "DELETE FROM queries WHERE id = ?1", id
   end
 
-  private def internal_queries(sel : String, order : String? = nil, visibility : Int32? = nil, user : String? = nil, search : String? = nil, limit : Int? = nil, offset : Int? = nil)
+  private def internal_queries(sel : String, order : String? = nil, visibility : Int32? = nil, user : String? = nil, search : String? = nil, limit : Int64? = nil, offset : Int64? = nil)
     @db.query "\
       SELECT #{sel} \
         FROM queries q \
@@ -363,13 +368,16 @@ class Query
   end
 
   # Execute the query and yield for each row.
+  # May yield one row more than max_rows.
   #
   # We have to cast the query columns to 'text' because crystal-pg uses the
   # binary protocol to fetch rows, which means formatting the results has
   # become our responsibility instead of Postgres', even though we can't
   # possibly be expected to do that for every possible type.
   # TODO: Find a way to use the text protocol instead? Or perhaps COPY? (easier to cache, perhaps?)
-  def execute(ctx)
+  def execute(ctx, max_rows : UInt32)
+    # BUG: We do not have an ORDER BY in the outer query and SQL does not
+    # guarantee that the row order of the subquery is preserved. Oof.
     q = String.build do |str|
       str << "SELECT"
       columns(ctx.db).each_index do |i|
@@ -381,9 +389,9 @@ class Query
         str << "," if i > 0
         str << " col_#{i}"
       end
-      str << ")"
+      str << ") LIMIT " << (1+max_rows)
     end
-    ctx.storage.with_cache("select:#{sql}") do |io|
+    ctx.storage.with_cache("select#max#{max_rows}:#{sql}") do |io|
       if io.writer
         csv = CSV::Builder.new io
         t1 = Time.monotonic
@@ -479,12 +487,11 @@ module HTML
     def self.label; "Table"; end
     def to_s(io)
       return if @query.sql == ""
-      # TODO: Max rows limit or something
       # TODO: Format URLs, insert <br>'s for multiline values, summarize large columns?
       num = 0
       t1 = Time.monotonic
       columns = @query.columns @ctx.db
-      cached = @query.execute(@ctx) do |row|
+      cached = @query.execute(@ctx, @ctx.config.max_table_rows) do |row|
         if num == 0
           io << %{<table class="results"><thead><tr>}
           columns.each do |c|
@@ -493,6 +500,7 @@ module HTML
           end
           io << "</tr></thead><tbody>"
         end
+        next if num >= @ctx.config.max_table_rows
         num += 1
         io << "\n<tr>"
         row.each_with_index do |v, i|
@@ -502,8 +510,9 @@ module HTML
         end
         io << "</tr>"
       end
-      io << "\n</tbody></table>"
-      io << "<p>" << num << " results"
+      io << "\n</tbody></table><p>"
+      io << "Limited to " if num >= @ctx.config.max_table_rows
+      io << num << " results"
       if cached
         io << " (cached)"
       else
@@ -707,7 +716,7 @@ module HTML
         search: !search || search == "" ? nil : %{(?i:#{search})},
       }
       total = @ctx.storage.queries **args
-      per_page = 100
+      per_page = @ctx.config.queries_per_page
       max_page = ((total + per_page - 1) // per_page).clamp(1, 100_000)
       page = ((@ctx.query_params["p"]?||"1").to_i?||1).clamp(1, max_page)
       io << "<h2>" << HTML.esc(title) << "</h2>"
@@ -763,7 +772,7 @@ module HTML
               when "ca"; "q.created"
               when "ta"; "q.title, q.updated DESC"
               else; "q.updated DESC"; end
-      @ctx.storage.queries(**args, order: order, limit: per_page, offset: (page-1)*per_page) do |row|
+      @ctx.storage.queries(**args, order: order, limit: per_page.to_i64, offset: ((page-1)*per_page).to_i64) do |row|
         io << "\n<tr>\
           <td>" << Time.unix(row[:created]).to_s("%F") << "</td>\
           <td>" << Time.unix(row[:updated]).to_s("%F") << "</td>"
