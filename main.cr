@@ -18,7 +18,7 @@ CSS_PATH = {{ "/" + `sha1sum style.css | head -c 16`.stringify + ".css" }}
 config_path = "config.ini"
 
 OptionParser.parse do |parser|
-  parser.banner = "Usage: sqliaas [arguments]"
+  parser.banner = "Usage: sqlbin [arguments]"
   parser.on("-c PATH", "--config=PATH", "Path to the configation file") {|p| config_path = p}
   parser.on("-h", "--help", "Show this help") do
     puts parser
@@ -29,7 +29,7 @@ end
 class Conf
   getter db : String, storage : String, bind
   getter id_anon, name_anon
-  getter id_header : (String|Nil), name_header : (String|Nil)
+  getter id_header : String?, name_header : String?
   getter min_query_time : Float32, check_interval : Int32, max_age : Int32
 
   def initialize(path)
@@ -68,6 +68,7 @@ class Storage
     Dir.mkdir_p @path, 0o700
     Dir.mkdir "#{@path}/db" if !Dir.exists? "#{@path}/db"
     Dir.mkdir "#{@path}/cache" if !Dir.exists? "#{@path}/cache"
+    File.write "#{@path}/cache/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n" if !File.exists? "#{@path}/cache/CACHEDIR.TAG"
     @db = DB.open "sqlite3://#{@path}/db/db.sqlite3"
     init_schema
   end
@@ -103,6 +104,10 @@ class Storage
     @db.exec "UPDATE users SET name = ?2 WHERE id = ?1 AND name <> ?2", id, name
   end
 
+  def get_user(id : String)
+    @db.scalar("SELECT name FROM users WHERE id = ?", id).as(String)
+  end
+
   def save_query(query, user_id, user_name)
     @db.exec "INSERT INTO users (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", user_id, user_name
     id = query.save || Random::Secure.rand(Int64)
@@ -110,12 +115,12 @@ class Storage
     # each other's queries, this code still allows someone to save a query
     # with a chosen, non-random, ID. Not really a problem, I guess?
     @db.scalar(%{\
-      INSERT INTO queries (id, visibility, user, title, sql, params) \
-                   VALUES (?1, ?2,         ?3,   ?4,    ?5,  ?6) \
+      INSERT INTO queries (id, visibility, user, title,                                     sql, params) \
+                   VALUES (?1, ?2,         ?3,   coalesce(nullif(?4, ''), 'Unnamed query'), ?5,  ?6) \
       ON CONFLICT (id) DO UPDATE SET \
         updated = unixepoch('now'), \
         visibility = ?2, \
-        title = ?4, \
+        title = coalesce(nullif(?4, ''), title), \
         sql = ?5, \
         params = ?6
       WHERE user = ?3
@@ -132,16 +137,35 @@ class Storage
       as: {title: String, sql: String, params: String, visibility: Int32, user_id: String, created: Int64, updated: Int64, user_name: String}
   end
 
-  def queries(user : (String | Nil) = nil, limit : Int = 100_000, offset : Int = 0)
-    @db.query_each(%{\
-      SELECT q.id, q.title, q.created, q.updated, q.user, u.name
-        FROM queries q
-        JOIN users u ON u.id = q.user
-       WHERE (#{user ? "q.user = ?" : "1=1 or ?"})
-       ORDER BY q.updated DESC
-       LIMIT ? OFFSET ?}, user, limit, offset) do |row|
-      yield row.read id: Int64, title: String, created: Int64, updated: Int64, user_id: String, user_name: String
+  private def internal_queries(sel : String, order : String? = nil, visibility : Int32? = nil, user : String? = nil, search : String? = nil, limit : Int? = nil, offset : Int? = nil)
+    @db.query "\
+      SELECT #{sel} \
+        FROM queries q \
+        JOIN users u ON u.id = q.user \
+       WHERE (1 IN(1,?1,?2,?3,?4,?5))
+             #{user ? "AND q.user = ?1" : ""} \
+             #{visibility ? "AND q.visibility = ?2" : ""} \
+             #{search ? "AND q.title REGEXP ?3" : ""} \
+             #{order ? "ORDER BY #{order}" : ""} \
+             #{limit ? "LIMIT ?4" : ""} \
+             #{offset ? "OFFSET ?5" : ""}",
+       user, visibility, search, limit, offset
+  end
+
+  def queries(**args)
+    q = internal_queries "COUNT(*)", **args
+    q.move_next
+    res = q.read(Int64)
+    q.close
+    res
+  end
+
+  def queries(**args, &)
+    q = internal_queries "q.id, q.visibility, q.title, q.created, q.updated, q.user, u.name", **args
+    q.each do
+      yield q.read id: Int64, visibility: Int32, title: String, created: Int64, updated: Int64, user_id: String, user_name: String
     end
+    q.close
   end
 
   class Cache < IO
@@ -237,7 +261,7 @@ class Storage
     t1 = Time.monotonic
     oldest = Time.utc - max_age
     num, size = 0, 0
-    Dir.glob("#{@path}/cache/??????????????????????????????????") do |fn|
+    Dir.glob("#{@path}/cache/????????????????????????????????") do |fn|
       begin
         nfo = File.info(fn)
         if nfo.modification_time < oldest
@@ -257,14 +281,14 @@ storage = Storage.new config.storage
 
 
 class Query
-  getter input, analyze, title, vis, save : (Nil | Int64)
+  getter input, analyze, title, vis, save : Int64?
 
   # string when viewing, nil when editing
-  getter id : (Nil | String), created : (Nil | Time), updated : (Nil | Time)
-  getter user_id : (Nil | String), user_name : (Nil | String)
+  getter id : String?, created : Time?, updated : Time?
+  getter user_id : String?, user_name : String?
 
   @analyze = uninitialized Bool
-  @columns : (Nil | Array(Column))
+  @columns : Array(Column)?
 
   enum Visibility
     Private
@@ -278,7 +302,7 @@ class Query
     id.to_u64(16).to_i64!
   end
 
-  def self.id_to_i?(id : String) (Nil | Int64)
+  def self.id_to_i?(id : String) Int64?
     id =~ /^[0-9a-f]{16}$/ ? Query.id_to_i id : nil
   end
 
@@ -423,7 +447,6 @@ class Query
   end
 
   def save(ctx)
-    @title = "Unnamed" if @title == ""
     Query.id_to_s ctx.storage.save_query self, ctx.user_id, ctx.user_name
   end
 end
@@ -458,7 +481,7 @@ module HTML
       columns = @query.columns @ctx.db
       cached = @query.execute(@ctx) do |row|
         if num == 0
-          io << "<table><thead><tr>"
+          io << %{<table class="results"><thead><tr>}
           columns.each do |c|
             io << "<th" << (c.int ? %{ class="int"} : "") << ">"
             io << HTML.esc(c.name) << "</th>"
@@ -538,25 +561,24 @@ module HTML
       io << %{<button class="hidden" type="submit" formmethod="post"></button>}
     end
     def to_s(io)
-      io << %{<fieldset class="form">\
-        <fieldset>\
-          <label for="save">Action</label>\
-          <select id="save" name="save">\
-            <option value="">New</option>}
+      io << %{<fieldset class="form">}
       has_q = false
-      @ctx.storage.queries(user: @ctx.user_id) do |q|
+      @ctx.storage.queries(user: @ctx.user_id, order: "q.updated DESC") do |q|
         unless has_q
-          io << %{<optgroup label="Overwrite existing query">}
+          io << %{\
+            <fieldset>\
+              <label for="save">Target</label>\
+              <select id="save" name="save">\
+                <option value="">New query</option>\
+                <optgroup label="Overwrite existing query">}
           has_q = true
         end
         io << %{<option value="} << Query.id_to_s(q[:id]) << %{"}
         io << " selected" if @query.save ? q[:id] == @query.save : q[:title] == @ctx.query_params["title"]?
         io << ">" << HTML.esc(q[:title]) << "</option>"
       end
-      io << "</optgroup>" if has_q
+      io << "</optgroup></select></fieldset>" if has_q
       io << %{\
-          </select>\
-        </fieldset>\
         <fieldset>\
           <label for="title">Title</label>\
           <input type="text" id="title" name="title" value="} << HTML.esc(@query.title) << %{">\
@@ -576,28 +598,12 @@ module HTML
     end
   end
 
-  class Render
+  struct QueryPage
     def initialize(@ctx : Context, @query : Query); end
-
-    def header(io)
-      # This will be more dynamic in the future. The second part at least.
-      io << %{\
-      <header>\
-        <h1>SQLiaaS</h1>\
-        <menu>\
-          <li><a href="/">New</a></li>\
-          <li><a href="">Schema</a></li>\
-          <li><a href="">Explore</a></li>\
-          <li><a href="">About</a></li>\
-        </menu>\
-        <menu>\
-          <li>} << @ctx.user_name << %{</li>\
-          <li><a href="/~} << @ctx.user_id << %{">My queries</a></li>\
-        </menu>\
-      </header>}
+    def title
+      @query.id ? @query.title : "New query"
     end
-
-    def main(io)
+    def to_s(io)
       tabs = [QueryTable, QueryExplain, QueryGraph, QueryExport, QuerySave]
       tab = tabs.find(tabs[0]) {|t| t.id == @ctx.query_params["tab"]?.try(&.[0]?) }
       params = @query.form_params
@@ -658,7 +664,121 @@ module HTML
       io << "</nav>"
       io << tab.new @ctx, @query
       io << "</form>" if qid == nil
-      io << "</main>"
+    end
+  end
+
+  class BrowsePage
+    def initialize(@ctx : Context); end
+    def initialize(@ctx : Context, @user_id : String?, @user_name : String?); end
+    def own
+      @user_id == @ctx.user_id
+    end
+    def title
+      own ? "My Queries" : (@user_name.try {|v| "Queries by #{v}"}) || "Browse queries"
+    end
+    def to_s(io)
+      begin
+        search = @ctx.query_params["q"]
+        Regex.new search
+      rescue
+        search = @ctx.query_params["q"]?.try {|p| Regex.escape p}
+      end
+      args = {
+        user: @user_id,
+        visibility: own ? (@ctx.query_params["v"]?||"").to_i?.try {|v| v.clamp(0,2)} : 2,
+        search: !search || search == "" ? nil : %{(?i:#{search})},
+      }
+      total = @ctx.storage.queries **args
+      per_page = 100
+      max_page = ((total + per_page - 1) // per_page).clamp(1, 100_000)
+      page = ((@ctx.query_params["p"]?||"1").to_i?||1).clamp(1, max_page)
+      io << "<h2>" << HTML.esc(title) << "</h2>"
+      if total == 0 && page == 1 && args[:visibility] == (own ? nil : 2) && !args[:search]
+        io << "<p>"
+        io << (own ? "You have no saved queries." :
+               @user_name.try {|v| "#{v} has no saved queries."} || "No queries found.")
+        io << "</p>"
+        return
+      end
+      io << %{\
+        <form><fieldset class="tableopts">\
+          <select name="s">\
+            <option value="">Recently updated</option>\
+            <option value="cd"} << (@ctx.query_params["s"]? == "cd" ? " selected" : "") << %{>Newest</option>\
+            <option value="ca"} << (@ctx.query_params["s"]? == "ca" ? " selected" : "") << %{>Oldest</option>\
+            <option value="ta"} << (@ctx.query_params["s"]? == "ta" ? " selected" : "") << %{>Title</option>\
+          </select>}
+      if own
+        io << %{
+          <select name="v">\
+            <option value="">Any visibility</option>\
+            <option value="0"} << (args[:visibility] == 0 ? " selected" : "") << %{>Private</option>\
+            <option value="1"} << (args[:visibility] == 1 ? " selected" : "") << %{>Unlisted</option>\
+            <option value="2"} << (args[:visibility] == 2 ? " selected" : "") << %{>Public</option>\
+          </select>}
+      end
+      if max_page > 1
+        io << %{<select name="p">}
+        max_page.times {|i| io << %{<option value="#{i+1}"} << (i+1 == page ? " selected" : "") << ">Page #{i+1}</option>" }
+        io << %{</select>}
+      end
+      io << %{
+          <input type="text" name="q" placeholder="Regexp title search..." value="} << HTML.esc(@ctx.query_params["q"]?||"") << %{">\
+          <button type="submit">Update</button>\
+        </fieldset></form>}
+      if total == 0
+        io << "<p>No queries found.</p>"
+        return
+      end
+      io << "\
+        <table>\
+          <thead><tr>\
+            <th>Created</th>\
+            <th>Updated</th>"
+      io << "<th>Visibility</th>" if own
+      io << "<th>User</th>" if !@user_id
+      io << "<th>Title</th>\
+          </tr></thead>\
+          <tbody>"
+      order = case @ctx.query_params["s"]?
+              when "cd"; "q.created DESC"
+              when "ca"; "q.created"
+              when "ta"; "q.title, q.updated DESC"
+              else; "q.updated DESC"; end
+      @ctx.storage.queries(**args, order: order, limit: per_page, offset: (page-1)*per_page) do |row|
+        io << "\n<tr>\
+          <td>" << Time.unix(row[:created]).to_s("%F") << "</td>\
+          <td>" << Time.unix(row[:updated]).to_s("%F") << "</td>"
+        io << "<td>" << Query::Visibility.new(row[:visibility]) << "</td>" if own
+        io << %{<td><a href="/~} << row[:user_id] << %{">} << row[:user_name] << %{</a></td>} if !@user_id
+        io << %{\
+          <td><a href="/} << Query.id_to_s(row[:id]) << %{">} << HTML.esc(row[:title]) << "</a></td>\
+          </tr>"
+      end
+      io << "\
+          </tbody>\
+        </table>"
+    end
+  end
+
+  class Render
+    def initialize(@ctx : Context, @page : (BrowsePage | QueryPage)); end
+
+    def header(io)
+      io << %{\
+      <header>\
+        <h1>SQLBin</h1>\
+        <menu>\
+          <li><a href="/">New</a></li>\
+          <li><a href="">Schema</a></li>\
+          <li><a href="/browse">Browse</a></li>\
+          <li><a href="">About</a></li>\
+        </menu>\
+        <menu>\
+          <li>} << @ctx.user_name << %{</li>\
+          <li><a href="/~} << @ctx.user_id << %{">My queries</a></li>\
+        </menu>\
+      </header>}
     end
 
     def write(res)
@@ -675,13 +795,11 @@ module HTML
         <html>\
         <head>\
           <link href="} << CSS_PATH << %{" rel="stylesheet">\
-          <title>} << (@query.id ? @query.title : "New query") << %{</title>\
+          <title>} << @page.title << %{</title>\
         </head>\
         <body>}
       header io
-      io << "<main>"
-      main io
-      io << "</main></body></html>"
+      io << "<main>" << @page << "</main></body></html>"
       io.close
     end
   end
@@ -728,7 +846,7 @@ server = HTTP::Server.new do |context|
     res.headers["Location"] = "/#{id}"
   elsif req.path == "/"
     query = Query.new ctx.query_params
-    HTML::Render.new(ctx, query).write res
+    HTML::Render.new(ctx, HTML::QueryPage.new ctx, query).write res
   elsif req.path =~ /^\/([0-9a-f]{16})(?:\/([tegx]))?$/
     begin
       query = Query.new storage, $1
@@ -741,8 +859,17 @@ server = HTTP::Server.new do |context|
       res << "This query is marked as private"
     else
       req.query_params["tab"] = $2 if $2?
-      HTML::Render.new(ctx, query).write res
+      HTML::Render.new(ctx, HTML::QueryPage.new ctx, query).write res
     end
+  elsif req.path == "/browse"
+    HTML::Render.new(ctx, HTML::BrowsePage.new ctx).write res
+  elsif req.path =~ /^\/~([^\/]+)$/
+    begin
+      user_name = $1 == ctx.user_id ? ctx.user_name : ctx.storage.get_user $1
+    rescue
+      next not_found res
+    end
+    HTML::Render.new(ctx, HTML::BrowsePage.new ctx, $1, user_name).write res
   else
     not_found res
   end

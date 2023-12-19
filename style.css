@@ -53,8 +53,8 @@ nav :not(.tab) {
 }
 
 h2 {
-    display: inline;
-    padding-left: 10px;
+    display: inline-block;
+    margin: 5px 0 10px 10px;
 }
 summary {
     cursor: pointer;
@@ -101,7 +101,7 @@ button, input[type=text], textarea, select {
     padding: 2px 5px;
 }
 #save, #title { width: 400px }
-table, pre {
+table, pre, fieldset.tableopts {
     margin: 3px 0 10px 10px;
 }
 
@@ -113,6 +113,8 @@ th {
 }
 td, th {
     padding: 1px 7px 1px 3px;
+}
+.results td, .results th {
     font-size: small;
 }
 tr:nth-child(even) {
