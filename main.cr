@@ -68,6 +68,7 @@ db = DB.open config.db
 
 class Storage
   @db : DB::Database
+  getter xsrf_secret : Bytes
 
   def initialize(@path : String)
     Dir.mkdir_p @path, 0o700
@@ -76,6 +77,7 @@ class Storage
     File.write "#{@path}/cache/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n" if !File.exists? "#{@path}/cache/CACHEDIR.TAG"
     @db = DB.open "sqlite3://#{@path}/db/db.sqlite3"
     init_schema
+    @xsrf_secret = @db.scalar("SELECT value FROM globals WHERE key = 'xsrf_secret'").as(Bytes)
   end
 
   private def init_schema
@@ -100,6 +102,16 @@ class Storage
         params     text NOT NULL
       ) STRICT
       SQL
+      ver += 1
+    end
+    if ver == 1
+      @db.exec <<-SQL
+      CREATE TABLE globals (
+        key    text NOT NULL PRIMARY KEY,
+        value  text
+      )
+      SQL
+      @db.exec "INSERT INTO globals VALUES (?, ?)", "xsrf_secret", Random::Secure.random_bytes
       ver += 1
     end
     @db.exec "PRAGMA user_version = #{ver}"
@@ -562,10 +574,10 @@ module HTML
     def self.id; 's'; end
     def self.label; "Save"; end
     def self.params; ["title","vis","save"]; end
-    def self.pre_header(io)
+    def pre_header(io)
       # Need to ensure that the first submit button in the form is our save button,
       # otherwise hitting the enter key in an input won't save.
-      io << %{<button class="hidden" type="submit" formmethod="post"></button>}
+      io << %{<button class="hidden" type="submit" formmethod="post" name="xsrf" value="} << @ctx.xsrf_token << %{"></button>}
     end
     def to_s(io)
       io << %{<fieldset class="form">}
@@ -599,7 +611,7 @@ module HTML
           </select>\
         </fieldset>\
         <fieldset>\
-          <button type="submit" formmethod="post">Save</button>\
+          <button type="submit" formmethod="post" name="xsrf" value="} << @ctx.xsrf_token << %{">Save</button>\
         </fieldset>\
         </fieldset>}
     end
@@ -613,6 +625,7 @@ module HTML
       io << %{\
         <h1>Delete query</h1>\
         <form method="POST" action="/delete">\
+        <input type="hidden" name="xsrf" value="} << @ctx.xsrf_token << %{">\
         <p>Are you sure?</p>\
         <p><button type="submit" name="delete" value="} << @query.id << %{">Yes, please delete this query.</button></p>\
         </form>}
@@ -627,6 +640,7 @@ module HTML
     def to_s(io)
       tabs = [QueryTable, QueryExplain, QueryGraph, QueryExport, QuerySave, QueryDelete]
       tab = tabs.find(tabs[0]) {|t| t.id == @ctx.query_params["tab"]?.try(&.[0]?) }
+      tab_obj = tab.new @ctx, @query
       params = @query.form_params
       qid = @query.id
       if qid
@@ -675,7 +689,7 @@ module HTML
               rows=} << (@query.input.count('\n')+1).clamp(10,20) <<
               ">" << HTML.esc(@query.input) << %{</textarea>\
           <nav>}
-        tab.pre_header io if tab.responds_to? :pre_header
+        tab_obj.pre_header io if tab_obj.responds_to? :pre_header
         tabs.each do |t|
           next if !t.responds_to? :label
           io << %{<button type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
@@ -689,7 +703,7 @@ module HTML
         end
       end
       io << "</nav>"
-      io << tab.new @ctx, @query
+      io << tab_obj
       io << "</form>" if qid == nil
     end
   end
@@ -846,6 +860,17 @@ class Context
   def query_params
     @req.query_params
   end
+
+  # Normally I truncate hashes because their default security level is overkill.
+  # This time it's the opposite: the truncation is to protect against length extension attacks.
+  # (Best practices would obviously suggest I'd use HMAC instead, but when did I ever follow advise?)
+  def xsrf_token(offset : Time::Span = 0.days)
+    Digest::SHA256.new.update(storage.xsrf_secret).update((Time.utc - offset).to_s("%F")).update(@user_id).hexfinal[0..31]
+  end
+
+  def xsrf_verify(token)
+    token == xsrf_token || token == xsrf_token(1.days) || token == xsrf_token(2.days)
+  end
 end
 
 def not_found(res)
@@ -867,10 +892,16 @@ server = HTTP::Server.new do |context|
     res.headers["Content-Encoding"] = "gzip"
     res.print CSS_BODY
   elsif req.path == "/" && req.method == "POST"
-    query = Query.new req.form_params
-    id = query.save ctx
-    res.status = HTTP::Status::SEE_OTHER
-    res.headers["Location"] = "/#{id}"
+    if !ctx.xsrf_verify(req.form_params["xsrf"]?||"")
+      res.status = HTTP::Status::FORBIDDEN
+      res.content_type = "text/plain"
+      res << "Session expired, please reload the previous page and try again"
+    else
+      query = Query.new req.form_params
+      id = query.save ctx
+      res.status = HTTP::Status::SEE_OTHER
+      res.headers["Location"] = "/#{id}"
+    end
   elsif req.path == "/"
     query = Query.new ctx.query_params
     HTML::Render.new(ctx, HTML::QueryPage.new ctx, query).write res
@@ -889,6 +920,12 @@ server = HTTP::Server.new do |context|
       HTML::Render.new(ctx, HTML::QueryPage.new ctx, query).write res
     end
   elsif req.path == "/delete" && req.method == "POST"
+    if !ctx.xsrf_verify(req.form_params["xsrf"]?||"")
+      res.status = HTTP::Status::FORBIDDEN
+      res.content_type = "text/plain"
+      res << "Session expired, please reload the previous page and try again"
+      next
+    end
     begin
       query = Query.new storage, req.form_params["delete"]
     rescue ex
