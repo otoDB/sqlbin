@@ -31,7 +31,7 @@ class Conf
   getter id_anon, name_anon
   getter id_header : String?, name_header : String?
   getter min_query_time : Float32, check_interval : UInt32, max_age : UInt32
-  getter max_table_rows : UInt32, queries_per_page : UInt32
+  getter max_table_rows : UInt32, queries_per_page : UInt32, about : String?
 
   def initialize(path)
     conf = INI.parse File.open path
@@ -54,6 +54,7 @@ class Conf
     ui = conf["ui"]? || {} of String => String
     @max_table_rows = (ui["max_table_rows"]? || "10000").to_u32? || raise "Invalid value for ui.max_table_rows"
     @queries_per_page = (ui["queries_per_page"]? || "100").to_u32? || raise "Invalid value for ui.queries_per_page"
+    @about = ui["about"]?
   end
 end
 
@@ -802,8 +803,32 @@ module HTML
     end
   end
 
+  class AboutPage
+    def initialize(@ctx : Context); end
+    def title
+      "About"
+    end
+    def to_s(io)
+      io << %{<div class="about">}
+      cfg = @ctx.config.about
+      if cfg
+        File.open(cfg) {|f| IO.copy f, io}
+      else
+        io << <<-HTML
+        <h2>About</h2>
+        <p>
+         This website provides a simple and minimalistic interface to query a database with SQL.
+         Queries can be saved and shared with others.
+        </p>
+        <p><small>(This about page can be customized by setting ui.about in the configuration file)</small></p>
+        HTML
+      end
+      io << "</div>"
+    end
+  end
+
   class Render
-    def initialize(@ctx : Context, @page : (BrowsePage | QueryPage)); end
+    def initialize(@ctx : Context, @page : (AboutPage | BrowsePage | QueryPage)); end
 
     def header(io)
       io << %{\
@@ -813,7 +838,7 @@ module HTML
           <li><a href="/">New</a></li>\
           <li><a href="">Schema</a></li>\
           <li><a href="/browse">Browse</a></li>\
-          <li><a href="">About</a></li>\
+          <li><a href="/about">About</a></li>\
         </menu>\
         <menu>\
           <li>} << @ctx.user_name << %{</li>\
@@ -942,6 +967,8 @@ server = HTTP::Server.new do |context|
     end
   elsif req.path == "/browse"
     HTML::Render.new(ctx, HTML::BrowsePage.new ctx).write res
+  elsif req.path == "/about"
+    HTML::Render.new(ctx, HTML::AboutPage.new ctx).write res
   elsif req.path =~ /^\/~([^\/]+)$/
     begin
       user_name = $1 == ctx.user_id ? ctx.user_name : ctx.storage.get_user $1

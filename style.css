@@ -52,7 +52,7 @@ nav :not(.tab) {
     margin-left: auto;
 }
 
-h2 {
+h2, h3 {
     display: inline-block;
     margin: 5px 0 10px 10px;
 }
@@ -108,6 +108,9 @@ table, pre, fieldset.tableopts, p {
     margin: 5px 0 10px 10px;
 }
 
+div.about {
+    max-width: 800px;
+}
 table {
     border-collapse: collapse;
 }
