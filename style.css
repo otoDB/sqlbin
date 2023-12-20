@@ -53,8 +53,10 @@ nav :not(.tab) {
 }
 
 h2, h3 {
-    display: inline-block;
     margin: 5px 0 10px 10px;
+}
+.query h2 {
+    display: inline-block;
 }
 summary {
     cursor: pointer;
@@ -108,7 +110,7 @@ table, pre, fieldset.tableopts, p {
     margin: 5px 0 10px 10px;
 }
 
-div.about {
+.about {
     max-width: 800px;
 }
 table {
@@ -123,12 +125,27 @@ td, th {
 .results td, .results th {
     font-size: small;
 }
-tr:nth-child(even) {
+table.stripe tr:nth-child(even) {
     background: #eee;
 }
 .int {
     text-align: right;
 }
+
+.schema td {
+    font-family: monospace;
+}
+.schema .spacer {
+    height: 10px;
+}
+.schema .relation td {
+    background-color: #eee;
+}
+.schema .relation a {
+    text-decoration: none;
+    font-size: small;
+}
+.schema tr:not(.relation) td:first-child { padding-left: 20px }
 
 .hidden {
     display: none;

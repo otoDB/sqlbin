@@ -506,7 +506,7 @@ module HTML
       columns = @query.columns @ctx.db
       cached = @query.execute(@ctx, @ctx.config.max_table_rows) do |row|
         if num == 0
-          io << %{<table class="results"><thead><tr>}
+          io << %{<table class="stripe results"><thead><tr>}
           columns.each do |c|
             io << "<th" << (c.int ? %{ class="int"} : "") << ">"
             io << HTML.esc(c.name) << "</th>"
@@ -635,9 +635,8 @@ module HTML
 
   struct QueryPage
     def initialize(@ctx : Context, @query : Query); end
-    def title
-      @query.id ? @query.title : "New query"
-    end
+    def html_class; "query" end
+    def title; @query.id ? @query.title : "New query" end
     def to_s(io)
       tabs = [QueryTable, QueryExplain, QueryGraph, QueryExport, QuerySave, QueryDelete]
       tab = tabs.find(tabs[0]) {|t| t.id == @ctx.query_params["tab"]?.try(&.[0]?) }
@@ -712,6 +711,7 @@ module HTML
   class BrowsePage
     def initialize(@ctx : Context); end
     def initialize(@ctx : Context, @user_id : String?, @user_name : String?); end
+    def html_class; "browse" end
     def own
       @user_id == @ctx.user_id
     end
@@ -772,11 +772,11 @@ module HTML
         io << "<p>No queries found.</p>"
         return
       end
-      io << "\
-        <table>\
+      io << %{\
+        <table class="stripe">\
           <thead><tr>\
             <th>Created</th>\
-            <th>Updated</th>"
+            <th>Updated</th>}
       io << "<th>Visibility</th>" if own
       io << "<th>User</th>" if !@user_id
       io << "<th>Title</th>\
@@ -805,11 +805,9 @@ module HTML
 
   class AboutPage
     def initialize(@ctx : Context); end
-    def title
-      "About"
-    end
+    def html_class; "about" end
+    def title; "About" end
     def to_s(io)
-      io << %{<div class="about">}
       cfg = @ctx.config.about
       if cfg
         File.open(cfg) {|f| IO.copy f, io}
@@ -823,12 +821,57 @@ module HTML
         <p><small>(This about page can be customized by setting ui.about in the configuration file)</small></p>
         HTML
       end
-      io << "</div>"
+    end
+  end
+
+  class SchemaPage
+    def initialize(@ctx : Context); end
+    def html_class; "schema" end
+    def title; "Database Schema" end
+    def to_s(io)
+      # TODO: Check if we have select permissions on the objects we're querying? Not much point listing them, otherwise.
+      # TODO: Nullable, indices, constraints, comments, stats
+      relations = @ctx.db.query_all %{\
+        SELECT table_schema, table_name, table_type = 'VIEW' as isview \
+          FROM information_schema.tables \
+         WHERE table_schema NOT IN('information_schema', 'pg_catalog') \
+         ORDER BY table_schema, table_name \
+      }, as: {String, String, Bool}
+      last_schema = ""
+      relations.each do |(schema, name, isview)|
+        if last_schema != schema
+          io << "</table>" if last_schema != ""
+          last_schema = schema
+          io << "<h2>Schema " << HTML.esc(schema) << "</h2>"
+          io << "<table>"
+        end
+        id = HTML.esc "#{schema}.#{name}"
+        io << %{\
+          <tr class="spacer"></tr>\
+          <tr class="relation" id="} << id << %{">\
+            <td colspan=2>} << (isview ? "VIEW " : "TABLE ") << HTML.esc(name) << %{ \
+              <a href="#} << id << %{">¶</a>\
+            </td>
+          </td>}
+        @ctx.db.query_each(%{\
+          SELECT column_name, udt_name
+            FROM information_schema.columns
+           WHERE table_schema = $1 AND table_name = $2
+           ORDER BY ordinal_position
+        }, schema, name) do |rs|
+          col, type = rs.read(String, String)
+          io << %{<tr>\
+            <td>} << col << %{</td>\
+            <td>} << (type[0] == '_' ? "#{type[1..]}[]" : type) << %{</td>\
+          </tr>}
+        end
+      end
+      io << "</table>" if last_schema != ""
     end
   end
 
   class Render
-    def initialize(@ctx : Context, @page : (AboutPage | BrowsePage | QueryPage)); end
+    def initialize(@ctx : Context, @page : (AboutPage | BrowsePage | QueryPage | SchemaPage)); end
 
     def header(io)
       io << %{\
@@ -836,7 +879,7 @@ module HTML
         <h1>SQLBin</h1>\
         <menu>\
           <li><a href="/">New</a></li>\
-          <li><a href="">Schema</a></li>\
+          <li><a href="/schema">Schema</a></li>\
           <li><a href="/browse">Browse</a></li>\
           <li><a href="/about">About</a></li>\
         </menu>\
@@ -865,7 +908,7 @@ module HTML
         </head>\
         <body>}
       header io
-      io << "<main>" << @page << "</main></body></html>"
+      io << %{<main class="} << @page.html_class << %{">} << @page << "</main></body></html>"
       io.close
     end
   end
@@ -969,6 +1012,8 @@ server = HTTP::Server.new do |context|
     HTML::Render.new(ctx, HTML::BrowsePage.new ctx).write res
   elsif req.path == "/about"
     HTML::Render.new(ctx, HTML::AboutPage.new ctx).write res
+  elsif req.path == "/schema"
+    HTML::Render.new(ctx, HTML::SchemaPage.new ctx).write res
   elsif req.path =~ /^\/~([^\/]+)$/
     begin
       user_name = $1 == ctx.user_id ? ctx.user_name : ctx.storage.get_user $1
