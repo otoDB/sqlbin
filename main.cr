@@ -531,6 +531,7 @@ module HTML
               when 78; io << "<em>null</em>"
               when 110; io << "<br>"
               when 116; io << '\t'
+              when 92; io.write_byte 92
               else
                 io.write_byte 92
                 io.write_byte b
