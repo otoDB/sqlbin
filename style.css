@@ -109,6 +109,9 @@ button, input[type=text], textarea, select {
 table, pre, fieldset.tableopts, p {
     margin: 5px 0 10px 10px;
 }
+ul, ol {
+    margin: 5px 0 10px 30px;
+}
 
 .about {
     max-width: 800px;

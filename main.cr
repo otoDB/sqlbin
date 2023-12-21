@@ -31,7 +31,7 @@ class Conf
   getter id_anon, name_anon
   getter id_header : String?, name_header : String?
   getter min_query_time : Float32, check_interval : UInt32, max_age : UInt32
-  getter max_table_rows : UInt32, queries_per_page : UInt32, about : String?
+  getter max_table_rows : UInt32, max_export_rows : UInt32, queries_per_page : UInt32, about : String?
 
   def initialize(path)
     conf = INI.parse File.open path
@@ -53,6 +53,7 @@ class Conf
 
     ui = conf["ui"]? || {} of String => String
     @max_table_rows = (ui["max_table_rows"]? || "10000").to_u32? || raise "Invalid value for ui.max_table_rows"
+    @max_export_rows = (ui["max_export_rows"]? || "100000").to_u32? || raise "Invalid value for ui.max_export_rows"
     @queries_per_page = (ui["queries_per_page"]? || "100").to_u32? || raise "Invalid value for ui.queries_per_page"
     @about = ui["about"]?
   end
@@ -391,19 +392,20 @@ class Query
   # do. An alternative is to add support for the text-based protocol instead,
   # which would probably work just fine, but I went with COPY because that
   # gives us a single unified format also suitable for caching and exporting.
-  #
-  # TODO: Write the maximum max_rows to the cache, not just the number given?
-  # Alternatively, write the number of rows given but link cache files with
-  # different max_rows together if their limit isn't reached.
   def execute(ctx, max_rows : UInt32)
     remaining_rows = max_rows
     ctx.storage.with_cache("tsv:#{sql}") do |io|
       if io.writer
+        # Write the maximum number of rows we might use to the cache
+        cache_rows = {
+          ctx.config.max_table_rows,
+          ctx.config.max_export_rows
+        }.reduce {|acc, v| acc > v ? acc : v}
         t1 = Time.monotonic
         rd = ctx.db.exec_copy "COPY (#{sql}\n) TO STDOUT"
         loop do
-          break if remaining_rows == 0
-          remaining_rows -= 1
+          break if cache_rows == 0
+          cache_rows -= 1
 
           size = rd.remaining_row_size
           break if size == 0
@@ -413,12 +415,16 @@ class Query
           if t1
             if (Time.monotonic-t1).total_seconds < ctx.config.min_query_time
               io.cancel
+              cache_rows = remaining_rows
             end
             t1 = nil
           end
 
           io.write buf
-          yield String.new buf[0...-1]
+          if remaining_rows > 0
+            yield String.new buf[0...-1]
+            remaining_rows -= 1
+          end
         end
         rd.close
       else
@@ -595,8 +601,19 @@ module HTML
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 'x'; end
     def self.label; "Export"; end
+    def but(ext, label)
+      id = @query.id
+      id ? %{<a href="/#{id}.#{ext}">#{label}</a>} : %{<button type="submit" name="export" value="#{ext}">#{label}</button>}
+    end
     def to_s(io)
-      io << "<em>TODO</em>"
+      io << "\
+        <p>Select export format:</p>\
+        <ul>\
+          <li>" << but("tsv", "TSV") << " - Tab-separated values, the native PostgreSQL COPY output format.</li>\
+        </ul>\
+        <p><small>\
+          (More formats will be added later. Exported data is truncated to the first " << @ctx.config.max_export_rows.format << " rows)\
+        </small></p>"
     end
   end
 
@@ -923,12 +940,7 @@ module HTML
     def write(res)
       res.content_type = "text/html; charset=utf8"
       res.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
-      if @ctx.req.headers["Accept-Encoding"]?.try {|v| v =~ /gzip/}
-        res.headers["Content-Encoding"] = "gzip"
-        io = Compress::Gzip::Writer.new res, 3
-      else
-        io = res
-      end
+      io = @ctx.compress_out
       io << %{\
         <!DOCTYPE html>\
         <html>\
@@ -985,6 +997,34 @@ class Context
     @res << "404 Page Not Found"
   end
 
+  def compress_out
+    if req.headers["Accept-Encoding"]?.try {|v| v =~ /gzip/}
+      @res.headers["Content-Encoding"] = "gzip"
+      Compress::Gzip::Writer.new res, 3
+    else
+      @res
+    end
+  end
+
+  def export(query, mime, ext)
+    io = compress_out
+    res.headers["Content-Type"] = mime
+    res.headers["Content-Disposition"] = %{attachment; filename="#{query.id || "query"}-#{Time.utc.to_s("%FT%H%M%S")}.#{ext}"}
+    begin
+      query.execute(self, config.max_export_rows) {|row| yield io, row}
+    rescue ex
+      res.status = HTTP::Status::INTERNAL_SERVER_ERROR
+      res.headers["Content-Type"] = "text/plain"
+      res.headers.delete "Content-Disposition"
+      io << "Error during query execution: #{ex.message}\n"
+    end
+    io.close
+  end
+
+  def export_tsv(query)
+    export(query, "text/tab-separated-values", "tsv") {|io, row| io << row << "\n"}
+  end
+
   def handle_post
     xsrf_verify # All POST requests must have an "xsrf" form parameter
 
@@ -1015,7 +1055,11 @@ class Context
     case req.path
     when "/"
       query = Query.new query_params
-      HTML::Render.new(self, HTML::QueryPage.new self, query).write @res
+      if query_params["export"]?
+        export_tsv query
+      else
+        HTML::Render.new(self, HTML::QueryPage.new self, query).write @res
+      end
 
     when "/browse"
       HTML::Render.new(self, HTML::BrowsePage.new self).write @res
@@ -1026,7 +1070,7 @@ class Context
     when "/schema"
       HTML::Render.new(self, HTML::SchemaPage.new self).write @res
 
-    when /^\/([0-9a-f]{16})(?:\/([tegxd]))?$/
+    when /^\/([0-9a-f]{16})(?:\/([tegxd])|(\.tsv))?$/
       begin
         query = Query.new storage, $1
       rescue ex
@@ -1034,6 +1078,8 @@ class Context
       end
       if query.vis == Query::Visibility::Private && query.user_id != user_id
         forbidden "This query is marked as private"
+      elsif $3? == ".tsv"
+        export_tsv query
       else
         req.query_params["tab"] = $2 if $2?
         HTML::Render.new(self, HTML::QueryPage.new self, query).write @res
