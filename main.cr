@@ -916,17 +916,17 @@ end
 
 
 class Context
-  getter config, db, storage, req
+  getter config, db, storage, req, res
   getter user_id : String, user_name : String
 
-  def initialize(@config : Conf, @db : DB::Database, @storage : Storage, @req : HTTP::Request)
+  def initialize(@config : Conf, @db : PG::Connection, @storage : Storage, @req : HTTP::Request, @res : HTTP::Server::Response)
     @user_id   = config.id_header  .try {|h| @req.headers[h]? || config.id_anon  } || config.id_anon
     @user_name = config.name_header.try {|h| @req.headers[h]? || config.name_anon} || config.name_anon
     storage.update_user user_id, user_name
   end
 
   def query_params
-    @req.query_params
+    req.query_params
   end
 
   # Normally I truncate hashes because their default security level is overkill.
@@ -936,93 +936,123 @@ class Context
     Digest::SHA256.new.update(storage.xsrf_secret).update((Time.utc - offset).to_s("%F")).update(@user_id).hexfinal[0..31]
   end
 
-  def xsrf_verify(token)
-    token == xsrf_token || token == xsrf_token(1.days) || token == xsrf_token(2.days)
+  # Verifies "xsrf" token in the form params, returns false if it failed
+  private def xsrf_verify
+    token = @req.form_params["xsrf"]? || ""
+    return true if token == xsrf_token || token == xsrf_token(1.days) || token == xsrf_token(2.days)
+    forbidden "Session expired, please reload the previous page and try again"
   end
-end
 
-def not_found(res)
-  res.status = HTTP::Status::NOT_FOUND
-  res.content_type = "text/plain"
-  res << "404 Page Not Found"
+  def forbidden(message)
+    @res.status = HTTP::Status::FORBIDDEN
+    @res.content_type = "text/plain"
+    @res << message
+  end
+
+  def not_found
+    @res.status = HTTP::Status::NOT_FOUND
+    @res.content_type = "text/plain"
+    @res << "404 Page Not Found"
+  end
+
+  def handle_post
+    xsrf_verify # All POST requests must have an "xsrf" form parameter
+
+    case req.path
+    when "/"
+      query = Query.new req.form_params
+      id = query.save self
+      @res.status = HTTP::Status::SEE_OTHER
+      @res.headers["Location"] = "/#{id}"
+
+    when "/delete"
+      begin
+        query = Query.new storage, req.form_params["delete"]
+      rescue ex
+        return not_found
+      end
+      if query.user_id == user_id
+        storage.delete_query Query.id_to_i query.id.not_nil!
+        @res.status = HTTP::Status::SEE_OTHER
+        @res.headers["Location"] = "/~#{query.user_id}"
+      else
+        forbidden "This is not your query"
+      end
+    end
+  end
+
+  def handle_get
+    case req.path
+    when "/"
+      query = Query.new query_params
+      HTML::Render.new(self, HTML::QueryPage.new self, query).write @res
+
+    when "/browse"
+      HTML::Render.new(self, HTML::BrowsePage.new self).write @res
+
+    when "/about"
+      HTML::Render.new(self, HTML::AboutPage.new self).write @res
+
+    when "/schema"
+      HTML::Render.new(self, HTML::SchemaPage.new self).write @res
+
+    when /^\/([0-9a-f]{16})(?:\/([tegxd]))?$/
+      begin
+        query = Query.new storage, $1
+      rescue ex
+        return not_found
+      end
+      if query.vis == Query::Visibility::Private && query.user_id != user_id
+        forbidden "This query is marked as private"
+      else
+        req.query_params["tab"] = $2 if $2?
+        HTML::Render.new(self, HTML::QueryPage.new self, query).write @res
+      end
+
+    when /^\/~([^\/]+)$/
+      begin
+        uname = $1 == user_id ? user_name : storage.get_user $1
+      rescue
+        return not_found
+      end
+      HTML::Render.new(self, HTML::BrowsePage.new self, $1, uname).write res
+
+    else
+      not_found
+    end
+  end
 end
 
 server = HTTP::Server.new do |context|
   req, res = context.request, context.response
-  ctx = Context.new config, db, storage, req
   puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
+
   if req.path == "/robots.txt"
     res.content_type = "text/plain"
     res << "User-agent: *\nDisallow: /\n"
-  elsif req.path == CSS_PATH
+    next
+  end
+
+  if req.path == CSS_PATH
     res.content_type = "text/css"
     res.headers["Cache-Control"] = "max-age=31536000"
     res.headers["Content-Encoding"] = "gzip"
     res.print CSS_BODY
-  elsif req.path == "/" && req.method == "POST"
-    if !ctx.xsrf_verify(req.form_params["xsrf"]?||"")
-      res.status = HTTP::Status::FORBIDDEN
-      res.content_type = "text/plain"
-      res << "Session expired, please reload the previous page and try again"
+    next
+  end
+
+  db.using_connection do |conn|
+    ctx = Context.new config, conn.as(PG::Connection), storage, req, res
+    case req.method
+    when "POST"
+      ctx.handle_post
+    when "GET", "HEAD"
+      ctx.handle_get
     else
-      query = Query.new req.form_params
-      id = query.save ctx
-      res.status = HTTP::Status::SEE_OTHER
-      res.headers["Location"] = "/#{id}"
-    end
-  elsif req.path == "/"
-    query = Query.new ctx.query_params
-    HTML::Render.new(ctx, HTML::QueryPage.new ctx, query).write res
-  elsif req.path =~ /^\/([0-9a-f]{16})(?:\/([tegxd]))?$/
-    begin
-      query = Query.new storage, $1
-    rescue ex
-      next not_found res
-    end
-    if query.vis == Query::Visibility::Private && query.user_id != ctx.user_id
-      res.status = HTTP::Status::FORBIDDEN
+      res.status = HTTP::Status::METHOD_NOT_ALLOWED
       res.content_type = "text/plain"
-      res << "This query is marked as private"
-    else
-      req.query_params["tab"] = $2 if $2?
-      HTML::Render.new(ctx, HTML::QueryPage.new ctx, query).write res
+      res << "405 Method Not Allowed"
     end
-  elsif req.path == "/delete" && req.method == "POST"
-    if !ctx.xsrf_verify(req.form_params["xsrf"]?||"")
-      res.status = HTTP::Status::FORBIDDEN
-      res.content_type = "text/plain"
-      res << "Session expired, please reload the previous page and try again"
-      next
-    end
-    begin
-      query = Query.new storage, req.form_params["delete"]
-    rescue ex
-      next not_found res
-    end
-    if query.user_id == ctx.user_id
-      storage.delete_query Query.id_to_i query.id.not_nil!
-      res.status = HTTP::Status::SEE_OTHER
-      res.headers["Location"] = "/~#{query.user_id}"
-    else
-      res.status = HTTP::Status::FORBIDDEN
-      res.content_type = "text/plain"
-      res << "This is not your query"
-    end
-  elsif req.path == "/browse"
-    HTML::Render.new(ctx, HTML::BrowsePage.new ctx).write res
-  elsif req.path == "/about"
-    HTML::Render.new(ctx, HTML::AboutPage.new ctx).write res
-  elsif req.path == "/schema"
-    HTML::Render.new(ctx, HTML::SchemaPage.new ctx).write res
-  elsif req.path =~ /^\/~([^\/]+)$/
-    begin
-      user_name = $1 == ctx.user_id ? ctx.user_name : ctx.storage.get_user $1
-    rescue
-      next not_found res
-    end
-    HTML::Render.new(ctx, HTML::BrowsePage.new ctx, $1, user_name).write res
-  else
-    not_found res
   end
 end
 
