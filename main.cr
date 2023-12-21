@@ -199,10 +199,12 @@ class Storage
     end
 
     def close
+      return if @cancelled
       @gzip.close
     end
 
     def write(slice : Bytes) : Nil
+      return if @cancelled
       @gzip.write(slice)
     end
 
@@ -380,54 +382,51 @@ class Query
     end
   end
 
-  # Execute the query and yield for each row.
-  # May yield one row more than max_rows.
+  # Execute the query and yield a TSV-formatted string for each row, excluding
+  # trailing newline.
   #
-  # We have to cast the query columns to 'text' because crystal-pg uses the
-  # binary protocol to fetch rows, which means formatting the results has
-  # become our responsibility instead of Postgres', even though we can't
-  # possibly be expected to do that for every possible type.
-  # TODO: Find a way to use the text protocol instead? Or perhaps COPY? (easier to cache, perhaps?)
+  # Why TSV? The cystal-pg ResultSet API uses the binary protocol to transfer
+  # query results, which is efficient, but means that we are responsible for
+  # decoding and formatting every type, which we can't really be expected to
+  # do. An alternative is to add support for the text-based protocol instead,
+  # which would probably work just fine, but I went with COPY because that
+  # gives us a single unified format also suitable for caching and exporting.
+  #
+  # TODO: Write the maximum max_rows to the cache, not just the number given?
+  # Alternatively, write the number of rows given but link cache files with
+  # different max_rows together if their limit isn't reached.
   def execute(ctx, max_rows : UInt32)
-    # BUG: We do not have an ORDER BY in the outer query and SQL does not
-    # guarantee that the row order of the subquery is preserved. Oof.
-    q = String.build do |str|
-      str << "SELECT"
-      columns(ctx.db).each_index do |i|
-        str << "," if i > 0
-        str << " col_#{i}::text"
-      end
-      str << " FROM (#{sql}\n) x ("
-      columns(ctx.db).each_index do |i|
-        str << "," if i > 0
-        str << " col_#{i}"
-      end
-      str << ") LIMIT " << (1+max_rows)
-    end
-    ctx.storage.with_cache("select#max#{max_rows}:#{sql}") do |io|
+    remaining_rows = max_rows
+    ctx.storage.with_cache("tsv:#{sql}") do |io|
       if io.writer
-        csv = CSV::Builder.new io
         t1 = Time.monotonic
-        res = ctx.db.query q
-        # Silly edge case: the timer is checked on receiving the first row,
-        # which means queries returning 0 rows are always cached.
-        res.each do
-          row = Array(String).new res.column_count
-          res.column_count.times { row << res.read.to_s }
+        rd = ctx.db.exec_copy "COPY (#{sql}\n) TO STDOUT"
+        loop do
+          break if remaining_rows == 0
+          remaining_rows -= 1
+
+          size = rd.remaining_row_size
+          break if size == 0
+          buf = Bytes.new size
+          rd.read_fully buf
+
           if t1
             if (Time.monotonic-t1).total_seconds < ctx.config.min_query_time
-              csv = nil
               io.cancel
             end
             t1 = nil
           end
-          csv.row row if csv
+
+          io.write buf
+          yield String.new buf[0...-1]
+        end
+        rd.close
+      else
+        io.each_line do |row|
+          break if remaining_rows == 0
+          remaining_rows -= 1
           yield row
         end
-        res.close
-      else
-        csv = CSV::Parser.new io
-        csv.each_row {|row| yield row}
       end
       !io.writer
     end
@@ -500,11 +499,12 @@ module HTML
     def self.label; "Table"; end
     def to_s(io)
       return if @query.sql == ""
-      # TODO: Format URLs, insert <br>'s for multiline values, summarize large columns?
+      # TODO: Format URLs, summarize large or multiline columns?
       num = 0
       t1 = Time.monotonic
       columns = @query.columns @ctx.db
-      cached = @query.execute(@ctx, @ctx.config.max_table_rows) do |row|
+      return if columns.size == 0
+      cached = @query.execute(@ctx, @ctx.config.max_table_rows+1) do |row|
         if num == 0
           io << %{<table class="stripe results"><thead><tr>}
           columns.each do |c|
@@ -515,13 +515,42 @@ module HTML
         end
         next if num >= @ctx.config.max_table_rows
         num += 1
-        io << "\n<tr>"
-        row.each_with_index do |v, i|
-          io << "<td" << (columns[i].int ? %{ class="int"} : "") << ">"
-          io << HTML.esc(v)
-          io << "</td>"
+
+        # We're doing a lot of tiny little writes here; using a string builder
+        # as intermediate writer is somewhat faster than writing to 'io'
+        # directly, especially when it's a Gzip writer.
+        io << String.build do |io|
+          io << "\n<tr>"
+          col = 0
+          esc = false
+          io << "<td" << (columns[col].int ? %{ class="int"} : "") << ">"
+          row.each_byte do |b|
+            if esc
+              esc = false
+              case b
+              when 78; io << "<em>null</em>"
+              when 110; io << "<br>"
+              when 116; io << '\t'
+              else
+                io.write_byte 92
+                io.write_byte b
+              end
+            else
+              case b
+              when 92; esc = true
+              when 9
+                io << "</td>"
+                col += 1
+                io << "<td" << (columns[col].int ? %{ class="int"} : "") << ">"
+              when 38; io << "&amp;"
+              when 60; io << "&lt;"
+                # No need to escape > or " in this context
+              else io.write_byte b
+              end
+            end
+          end
+          io << "</td></tr>"
         end
-        io << "</tr>"
       end
       io << "\n</tbody></table><p>"
       io << "Limited to " if num >= @ctx.config.max_table_rows

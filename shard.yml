@@ -5,9 +5,8 @@ version: 0.1.0
 
 dependencies:
   pg:
-    github: will/crystal-pg
-    # We need at least commit 2040417943f55b9bbb5e43f655597f798f73b756, not yet part of a release
-    branch: master
+    github: 17dec/crystal-pg
+    branch: copyout
   sqlite3:
     github: crystal-lang/crystal-sqlite3
 
