@@ -872,17 +872,96 @@ module HTML
     def initialize(@ctx : Context); end
     def html_class; "schema" end
     def title; "Database Schema" end
+
+    def table_info(io, oid)
+      indices = @ctx.db.query_all %{\
+        SELECT c.relname, i.indkey, indnkeyatts, i.indisunique, i.indisprimary, i.indpred IS NOT NULL \
+          FROM pg_catalog.pg_index i \
+          JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+         WHERE i.indislive AND i.indrelid = $1 \
+         ORDER BY i.indisprimary DESC, i.indisunique DESC, i.indexrelid \
+      }, oid, as: {name: String, cols: Array(Int16), nkeys: Int16, unique: Bool, primary: Bool, partial: Bool}
+
+      num_unique, num_index, num_partial = 0, 0, 0
+      indices.each do |ind|
+        num_unique += 1 if ind[:unique] && !ind[:primary]
+        num_index += 1 if !ind[:unique] && !ind[:partial]
+        num_partial += 1 if !ind[:unique] && ind[:partial]
+      end
+
+      refs = @ctx.db.query_all %{\
+        SELECT c.conname, c.conkey, n.nspname, t.relname, \
+               (SELECT array_agg(a.attname ORDER BY k.n) \
+                 FROM unnest(c.confkey) WITH ORDINALITY k(num,n) \
+                 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.num) \
+          FROM pg_catalog.pg_constraint c \
+          JOIN pg_catalog.pg_class t ON t.oid = c.confrelid \
+          JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+         WHERE c.contype = 'f' AND c.conrelid = $1 \
+      }, oid, as: {name: String, cols: Array(Int16), fschema: String, fname: String, fcols: Array(String)}
+
+      @ctx.db.query_each(%{\
+        SELECT a.attnum, a.attname, t.typname, a.atttypmod, a.attnotnull \
+          FROM pg_catalog.pg_attribute a \
+          JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
+         WHERE NOT a.attisdropped \
+           AND a.attnum > 0 \
+           AND a.attrelid = $1 \
+         ORDER BY a.attnum \
+      }, oid) do |rs|
+        num, col, type, mod, notnull = rs.read(Int16, String, String, Int32, Bool)
+        io << %{<tr>\
+          <td>} << col << %{</td>\
+          <td>} << (type[0] == '_' ? "#{type[1..]}[]" : type) <<
+                   (type == "varchar" && mod != -1 ? "(#{mod-4})" : "") <<
+                   (notnull ? " not null" : "") << %{</td>\
+          <td>}
+
+        comma = false
+        # XXX: This representation can be a bit confusing for partial or expression indices
+        indices.each do |ind|
+          off = ind[:cols].index(num) || next
+          io << ',' if comma
+          comma = true
+          io << " " << (ind[:primary] ? "PRIMARY KEY" : ind[:unique] ? "UNIQUE" : ind[:partial] ? "PARTIAL INDEX" : "INDEX")
+          # index names are only interesting for disambiguation, don't output when there's no ambiguity.
+          need_name = ind[:cols].size > 1 && !ind[:primary] && (ind[:unique] ? num_unique > 1 : ind[:partial] ? num_partial > 1 : num_index > 1)
+          if need_name || ind[:cols].size > 1
+            io << "["
+            io << ind[:name] if need_name
+            io << " " if need_name && ind[:cols].size > 1
+            io << (off+1) << "/" << ind[:nkeys] if ind[:cols].size > 1
+            io << "]"
+          end
+        end
+
+        refs.each do |ref|
+          off = ref[:cols].index(num) || next
+          io << ',' if comma
+          comma = true
+          io << " REFERENCES"
+          io << '[' << (off+1) << '/' << ref[:cols].size << ']' if ref[:cols].size > 1
+          io << %{ <a href="#} << HTML.esc(ref[:fschema]) << "." << HTML.esc(ref[:fname]) << %{">} << HTML.esc(ref[:fname]) << "</a>"
+          io << '.' << HTML.esc(ref[:fcols][off])
+        end
+
+        io << %{</td>\
+          </tr>}
+      end
+    end
+
     def to_s(io)
-      # TODO: Check if we have select permissions on the objects we're querying? Not much point listing them, otherwise.
-      # TODO: Nullable, indices, constraints, comments, stats
+      # TODO: comments. Also, current styling is awful.
       relations = @ctx.db.query_all %{\
-        SELECT table_schema, table_name, table_type = 'VIEW' as isview \
-          FROM information_schema.tables \
-         WHERE table_schema NOT IN('information_schema', 'pg_catalog') \
-         ORDER BY table_schema, table_name \
-      }, as: {String, String, Bool}
+        SELECT c.oid, n.nspname, c.relname, c.relkind, c.reltuples \
+          FROM pg_catalog.pg_class c \
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname !~ '^(pg_|information_schema)' \
+           AND relkind IN('r', 'v', 'f', 'p', 'm') \
+         ORDER BY n.nspname, c.relname
+      }, as: {UInt32, String, String, Char, Float32}
       last_schema = ""
-      relations.each do |(schema, name, isview)|
+      relations.each do |(oid, schema, name, kind, tuples)|
         if last_schema != schema
           io << "</table>" if last_schema != ""
           last_schema = schema
@@ -893,22 +972,20 @@ module HTML
         io << %{\
           <tr class="spacer"></tr>\
           <tr class="relation" id="} << id << %{">\
-            <td colspan=2>} << (isview ? "VIEW " : "TABLE ") << HTML.esc(name) << %{ \
+            <td colspan=3>} << (
+                case kind
+                when 'm'; "MATERIALIZED VIEW"
+                when 'v'; "VIEW"
+                when 'f'; "FOREIGN TABLE"
+                when 'p'; "PARTITIONED TABLE"
+                else "TABLE"
+                end
+              ) << " <strong>" << HTML.esc(name) << "</strong> \
+              " << (tuples >= 0 ? "(~#{tuples.humanize} rows) " : "") << %{\
               <a href="#} << id << %{">¶</a>\
             </td>
           </td>}
-        @ctx.db.query_each(%{\
-          SELECT column_name, udt_name
-            FROM information_schema.columns
-           WHERE table_schema = $1 AND table_name = $2
-           ORDER BY ordinal_position
-        }, schema, name) do |rs|
-          col, type = rs.read(String, String)
-          io << %{<tr>\
-            <td>} << col << %{</td>\
-            <td>} << (type[0] == '_' ? "#{type[1..]}[]" : type) << %{</td>\
-          </tr>}
-        end
+        table_info io, oid
       end
       io << "</table>" if last_schema != ""
     end
