@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 require "option_parser"
 require "ini"
-require "csv"
 require "db"
 require "pg"
 require "sqlite3"
@@ -537,10 +536,7 @@ module HTML
               when 78; io << "<em>null</em>"
               when 110; io << "<br>"
               when 116; io << '\t'
-              when 92; io.write_byte 92
-              else
-                io.write_byte 92
-                io.write_byte b
+              else io.write_byte b
               end
             else
               case b
@@ -609,7 +605,8 @@ module HTML
       io << "\
         <p>Select export format:</p>\
         <ul>\
-          <li>" << but("tsv", "TSV") << " - Tab-separated values, the native PostgreSQL COPY output format.</li>\
+          <li>" << but("tsv", "TSV") << " - Tab-separated values, the default PostgreSQL COPY output format.</li>\
+          <li>" << but("csv", "CSV") << " - Comma-separated values, the shitty format everyone still uses.</li>\
         </ul>\
         <p><small>\
           (More formats will be added later. Exported data is truncated to the first " << @ctx.config.max_export_rows.format << " rows)\
@@ -1006,7 +1003,7 @@ class Context
     end
   end
 
-  def export(query, mime, ext)
+  def export_helper(query, mime, ext)
     io = compress_out
     res.headers["Content-Type"] = mime
     res.headers["Content-Disposition"] = %{attachment; filename="#{query.id || "query"}-#{Time.utc.to_s("%FT%H%M%S")}.#{ext}"}
@@ -1022,7 +1019,75 @@ class Context
   end
 
   def export_tsv(query)
-    export(query, "text/tab-separated-values", "tsv") {|io, row| io << row << "\n"}
+    export_helper(query, "text/tab-separated-values", "tsv") {|io, row| io << row << "\n"}
+  end
+
+  def export_csv(query)
+    # XXX: SQLPad's CSV export adds a header. Should we?
+    export_helper(query, "text/csv", "csv") do |io, row|
+      # I could use the CSV module here, but then I'd still need to unescape
+      # TSV values. This approach is more code but allocates less.
+      io << String.build do |io|
+        slice = row.to_slice
+        while !slice.empty?
+          if slice[0] == 9
+            slice = slice[1..]
+            io << ','
+          end
+          esc = false
+          needsquote = slice.each do |b|
+            if esc
+              esc = false
+              break true if b == 110 # \n
+              next
+            end
+            case b
+            when 9; break false # \t
+            when 34; break true # "
+            when 44; break true # ,
+            when 92; esc = true # \
+            end
+          end
+          io << '"' if needsquote
+          esc = false
+          bytes = 0
+          slice.each do |b|
+            if esc
+              esc = false
+              case b
+              when 78; # \N, treat as empty string
+              when 98;  io.write_byte 8   # \b
+              when 102; io.write_byte 12  # \f
+              when 114; io.write_byte 13  # \r
+              when 116; io.write_byte 9   # \t
+              when 118; io.write_byte 11  # \v
+              when 110; io.write_byte 10  # \n
+              else io.write_byte b
+              end
+            else
+              case b
+              when 9; break        # \t
+              when 34; io << %{""} # "
+              when 92; esc = true  # \
+              else io.write_byte b
+              end
+            end
+            bytes += 1
+          end
+          io << '"' if needsquote
+          slice = slice[bytes..]
+        end
+        io << "\r\n"
+      end
+    end
+  end
+
+  def export(query, format)
+    case format
+    when "tsv"; export_tsv query
+    when "csv"; export_csv query
+    else not_found
+    end
   end
 
   def handle_post
@@ -1056,7 +1121,7 @@ class Context
     when "/"
       query = Query.new query_params
       if query_params["export"]?
-        export_tsv query
+        export query, query_params["export"]
       else
         HTML::Render.new(self, HTML::QueryPage.new self, query).write @res
       end
@@ -1070,7 +1135,7 @@ class Context
     when "/schema"
       HTML::Render.new(self, HTML::SchemaPage.new self).write @res
 
-    when /^\/([0-9a-f]{16})(?:\/([tegxd])|(\.tsv))?$/
+    when /^\/([0-9a-f]{16})(?:\/([tegxd])|\.(tsv|csv))?$/
       begin
         query = Query.new storage, $1
       rescue ex
@@ -1078,8 +1143,8 @@ class Context
       end
       if query.vis == Query::Visibility::Private && query.user_id != user_id
         forbidden "This query is marked as private"
-      elsif $3? == ".tsv"
-        export_tsv query
+      elsif $3?
+        export query, $3
       else
         req.query_params["tab"] = $2 if $2?
         HTML::Render.new(self, HTML::QueryPage.new self, query).write @res
