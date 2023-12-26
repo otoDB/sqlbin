@@ -37,7 +37,7 @@ class Conf
     server = conf["server"]? || raise "Missing [server] configuration block"
     @db = server["db"]? || raise "Missing 'db' setting"
     @storage = server["storage"]? || raise "Missing 'storage' setting"
-    @bind = server["bind"]? || "tcp://127.0.0.0:8000/"
+    @bind = server["bind"]? || "tcp://127.0.0.1:8000/"
 
     user = conf["user"]? || {} of String => String
     @id_anon = user["id_anon"]? || "anonymous"
@@ -167,7 +167,7 @@ class Storage
        WHERE (1 IN(1,?1,?2,?3,?4,?5))
              #{user ? "AND q.user = ?1" : ""} \
              #{visibility ? "AND q.visibility = ?2" : ""} \
-             #{search ? "AND q.title REGEXP ?3" : ""} \
+             #{search ? "AND (q.title REGEXP ?3 OR q.sql REGEXP ?3)" : ""} \
              #{order ? "ORDER BY #{order}" : ""} \
              #{limit ? "LIMIT ?4" : ""} \
              #{offset ? "OFFSET ?5" : ""}",
@@ -809,7 +809,7 @@ module HTML
         io << %{</select>}
       end
       io << %{
-          <input type="text" name="q" placeholder="Regexp title search..." value="} << HTML.esc(@ctx.query_params["q"]?||"") << %{">\
+          <input type="text" name="q" placeholder="Regexp search..." value="} << HTML.esc(@ctx.query_params["q"]?||"") << %{">\
           <button type="submit">Update</button>\
         </fieldset></form>}
       if total == 0
