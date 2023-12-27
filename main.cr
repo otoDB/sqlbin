@@ -191,35 +191,52 @@ class Storage
   end
 
   class Cache < IO
-    getter writer, cancelled
+    include IO::Buffered
+
+    getter writer
+    getter? closed
 
     def initialize(@writer : Bool, @fd : File)
       @gzip = @writer ? Compress::Gzip::Writer.new fd, 3 : Compress::Gzip::Reader.new fd
-      @cancelled = false
+      @closed = false
     end
 
-    def close
-      return if @cancelled
+    def unbuffered_write(slice : Bytes) : Nil
+      return if @closed
+      @gzip.write slice
+    end
+
+    def unbuffered_read(slice : Bytes) : Int32
+      return 0 if @closed
+      @gzip.read slice
+    end
+
+    def unbuffered_flush
+      @gzip.flush
+      @fd.flush
+    end
+
+    def unbuffered_rewind
+      raise "Unable to rewind Cache"
+    end
+
+    def unbuffered_close
+      return if @closed
+      @closed = true
       @gzip.close
-    end
-
-    def write(slice : Bytes) : Nil
-      return if @cancelled
-      @gzip.write(slice)
-    end
-
-    def read(slice : Bytes) : Int32
-      @gzip.read(slice)
+      @fd.close
     end
 
     def cancel
+      return if @closed
+      @closed = true
       @gzip.close
-      @fd.truncate 0
-      @cancelled = true
+      @fd.truncate 0 if writer
+      @fd.close
     end
   end
 
-  # Open a cache file, yields with an IO object.
+  # Open a cache file and return an IO object.
   # If .writer is false, then the cache already exists and the IO can be read
   # from, otherwise the cache has just been created and the IO should be
   # written to.  This approach attempts to avoid the thundering herd problem
@@ -233,7 +250,7 @@ class Storage
   #   Not a problem in terms of correctness, just not great for performance.
   # Cache files are transparently compressed. The writer can call .cancel at
   # any time to drop this cache file.
-  def with_cache(id)
+  def cache(id)
     fn = "#{@path}/cache/#{Digest::SHA256.new.update(id).hexfinal[0..31]}"
     # Properly fixing the race conditions requires O_EXCL, https://github.com/crystal-lang/crystal/issues/7857
     10.times do
@@ -251,9 +268,7 @@ class Storage
         if rd.size == 0
           rd.close
         else
-          res = yield Cache.new false, rd
-          rd.close
-          return res
+          return Cache.new false, rd
         end
       end
 
@@ -266,17 +281,7 @@ class Storage
       rescue
         next
       end
-      begin
-        io = Cache.new true, wr
-        res = yield io
-        io.close
-      rescue ex
-        wr.truncate 0
-        raise ex
-      ensure
-        wr.close
-      end
-      return res
+      return Cache.new true, wr
     end
     raise "Unable to open '#{fn}' after 10 attempts"
   end
@@ -393,8 +398,9 @@ class Query
   # gives us a single unified format also suitable for caching and exporting.
   def execute(ctx, max_rows : UInt32)
     remaining_rows = max_rows
-    ctx.storage.with_cache("tsv:#{sql}") do |io|
-      if io.writer
+    cache = ctx.storage.cache "tsv:#{sql}"
+    begin
+      if cache.writer
         # Write the maximum number of rows we might use to the cache
         cache_rows = {
           ctx.config.max_table_rows,
@@ -413,27 +419,30 @@ class Query
 
           if t1
             if (Time.monotonic-t1).total_seconds < ctx.config.min_query_time
-              io.cancel
+              cache.cancel
               cache_rows = remaining_rows
             end
             t1 = nil
           end
 
-          io.write buf
+          cache.write buf unless cache.closed?
           if remaining_rows > 0
             yield String.new buf[0...-1]
             remaining_rows -= 1
           end
         end
+        cache.close unless cache.closed?
         rd.close
       else
-        io.each_line do |row|
+        cache.each_line do |row|
           break if remaining_rows == 0
           remaining_rows -= 1
           yield row
         end
       end
-      !io.writer
+      !cache.writer
+    ensure
+      cache.cancel
     end
   end
 
@@ -449,14 +458,18 @@ class Query
   end
 
   def explain(ctx)
-    ctx.storage.with_cache("explain:#{sql}") do |io|
-      if io.writer
+    cache = ctx.storage.cache "explain:#{sql}"
+    begin
+      if cache.writer
         res = internal_explain ctx.db
-        io << res
+        cache << res
+        cache.close
         res
       else
-        io.gets_to_end
+        cache.gets_to_end
       end
+    ensure
+      cache.cancel
     end
   end
 
