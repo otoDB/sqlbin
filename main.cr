@@ -645,6 +645,8 @@ module HTML
   end
 
   struct QueryTable
+    # Excluding floats, as their unpredictable precision often renders right-alignment useless.
+    NUMTYPES = { "int2" => true, "int4" => true, "int8" => true, "oid" => true, "numeric" => true }
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 't'; end
     def self.label; "Table"; end
@@ -656,7 +658,7 @@ module HTML
 
       io << %{<table class="stripe results"><thead><tr>}
       results.columns.each do |c|
-        io << "<th" << (false ? %{ class="int"} : "") << ">" # TODO: check type
+        io << "<th" << (NUMTYPES[@ctx.type_oids[c.oid]?||""]? ? %{ class="int"} : "") << ">"
         io << HTML.esc(c.name) << "</th>"
       end
       io << "</tr></thead><tbody>"
@@ -665,9 +667,9 @@ module HTML
         io << "\n<tr>"
         col = 0
         esc = false
-        results.columns.each do
+        results.columns.each do |c|
           val = results.read
-          io << "<td" << (false ? %{ class="int"} : "") << ">" # TODO: check type
+          io << "<td" << (NUMTYPES[@ctx.type_oids[c.oid]?||""]? ? %{ class="int"} : "") << ">"
           if val
             io << HTML.esc(val, true)
           else
@@ -1157,10 +1159,16 @@ end
 
 
 class Context
-  getter config, db, storage, req, res
+  getter config, db, storage, type_oids, req, res
   getter user_id : String, user_name : String
 
-  def initialize(@config : Conf, @db : PG::Connection, @storage : Storage, @req : HTTP::Request, @res : HTTP::Server::Response)
+  def initialize(
+      @config : Conf,
+      @db : PG::Connection,
+      @storage : Storage,
+      @type_oids : Hash(Int32, String),
+      @req : HTTP::Request,
+      @res : HTTP::Server::Response)
     @user_id   = config.id_header  .try {|h| @req.headers[h]? || config.id_anon  } || config.id_anon
     @user_name = config.name_header.try {|h| @req.headers[h]? || config.name_anon} || config.name_anon
     storage.update_user user_id, user_name
@@ -1360,6 +1368,8 @@ class Context
   end
 end
 
+type_oids = Hash(Int32, String).new
+
 server = HTTP::Server.new do |context|
   req, res = context.request, context.response
   puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
@@ -1379,7 +1389,7 @@ server = HTTP::Server.new do |context|
   end
 
   db.using_connection do |conn|
-    ctx = Context.new config, conn.as(PG::Connection), storage, req, res
+    ctx = Context.new config, conn.as(PG::Connection), storage, type_oids, req, res
     case req.method
     when "POST"
       ctx.handle_post
@@ -1399,6 +1409,14 @@ spawn do
     storage.cache_cleanup config.max_age.seconds
     sleep config.check_interval
   end
+end
+
+spawn do
+  db.query_all("SELECT oid::int, typname FROM pg_catalog.pg_type") do |r|
+    k, v = r.read Int32, String
+    type_oids[k] = v
+  end
+  sleep 1.hour
 end
 
 server.bind config.bind
