@@ -4,6 +4,7 @@ require "option_parser"
 require "ini"
 require "db"
 require "pg"
+require "csv"
 require "sqlite3"
 require "http/server"
 require "compress/gzip"
@@ -22,6 +23,12 @@ OptionParser.parse do |parser|
   parser.on("-h", "--help", "Show this help") do
     puts parser
     exit
+  end
+end
+
+class PG::Connection
+  def conn
+    connection
   end
 end
 
@@ -191,28 +198,39 @@ class Storage
   end
 
   class Cache < IO
+    # We're including a buffer here because the Gzip writer is pretty slow on small writes.
+    # The Gzip reader is already buffered, but we're just bypassing that one.
     include IO::Buffered
 
-    getter writer
-    getter? closed
+    @wr : Compress::Gzip::Writer?
+    @rd : Compress::Gzip::Reader?
 
-    def initialize(@writer : Bool, @fd : File)
-      @gzip = @writer ? Compress::Gzip::Writer.new fd, 3 : Compress::Gzip::Reader.new fd
-      @closed = false
+    def initialize(writer : Bool, @fd : File)
+      if writer
+        @wr = Compress::Gzip::Writer.new fd, 3
+      else
+        @rd = Compress::Gzip::Reader.new fd
+      end
+    end
+
+    def closed?
+      @fd.closed?
+    end
+
+    def writer
+      @wr != nil
     end
 
     def unbuffered_write(slice : Bytes) : Nil
-      return if @closed
-      @gzip.write slice
+      @wr.not_nil!.write slice
     end
 
     def unbuffered_read(slice : Bytes) : Int32
-      return 0 if @closed
-      @gzip.read slice
+      @rd.not_nil!.unbuffered_read slice
     end
 
     def unbuffered_flush
-      @gzip.flush
+      @wr.not_nil!.flush
       @fd.flush
     end
 
@@ -221,16 +239,13 @@ class Storage
     end
 
     def unbuffered_close
-      return if @closed
-      @closed = true
-      @gzip.close
+      (@wr || @rd).not_nil!.close
       @fd.close
     end
 
     def cancel
-      return if @closed
-      @closed = true
-      @gzip.close
+      return if closed?
+      (@wr || @rd).not_nil!.close
       @fd.truncate 0 if writer
       @fd.close
     end
@@ -387,63 +402,170 @@ class Query
     end
   end
 
-  # Execute the query and yield a TSV-formatted string for each row, excluding
-  # trailing newline.
-  #
-  # Why TSV? The cystal-pg ResultSet API uses the binary protocol to transfer
-  # query results, which is efficient, but means that we are responsible for
-  # decoding and formatting every type, which we can't really be expected to
-  # do. An alternative is to add support for the text-based protocol instead,
-  # which would probably work just fine, but I went with COPY because that
-  # gives us a single unified format also suitable for caching and exporting.
-  def execute(ctx, max_rows : UInt32)
-    remaining_rows = max_rows
-    cache = ctx.storage.cache "tsv:#{sql}"
-    begin
-      if cache.writer
-        # Write the maximum number of rows we might use to the cache
-        cache_rows = {
-          ctx.config.max_table_rows,
-          ctx.config.max_export_rows
-        }.reduce {|acc, v| acc > v ? acc : v}
-        t1 = Time.monotonic
-        rd = ctx.db.exec_copy "COPY (#{sql}\n) TO STDOUT"
-        loop do
-          break if cache_rows == 0
-          cache_rows -= 1
+  class Results
+    getter columns : Array(Column)
+    getter row : UInt32
 
-          size = rd.remaining_row_size
-          break if size == 0
-          buf = Bytes.new size
-          rd.read_fully buf
+    record Column, name : String, oid : Int32
 
-          if t1
-            if (Time.monotonic-t1).total_seconds < ctx.config.min_query_time
-              cache.cancel
-              cache_rows = remaining_rows
-            end
-            t1 = nil
-          end
+    # Cache format:
+    #   i32  number of columns
+    #   for each column:
+    #     i32    type oid
+    #     i32    name size
+    #     bytes  name
+    #   for each row:
+    #     for each column:
+    #       i32    value size (-1 for NULL)
+    #       bytes  value
 
-          cache.write buf unless cache.closed?
-          if remaining_rows > 0
-            yield String.new buf[0...-1]
-            remaining_rows -= 1
-          end
-        end
-        cache.close unless cache.closed?
-        rd.close
+    ENDIAN = IO::ByteFormat::LittleEndian
+
+    def initialize(sql : String, @max_rows : UInt32, @min_query_time : Float32, @conn : PG::Connection, @cache : Storage::Cache)
+      @columns = cached? ? cache_query : db_query sql
+      @row = 0
+      @numcols = 0_i16
+    end
+
+    def cached?
+      !@cache.writer
+    end
+
+    # Based on PG::Statement.perform_query
+    private def db_query(sql)
+      @t1 = Time.monotonic
+      conn = @conn.conn
+      conn.send_parse_message sql
+      conn.send_bind_message [] of PQ::Param, 0 # 0 for text format
+      conn.send_describe_portal_message
+      conn.send_execute_message
+      conn.send_sync_message
+      conn.expect_frame PQ::Frame::ParseComplete
+      conn.expect_frame PQ::Frame::BindComplete
+      frame = conn.expect_frame PQ::Frame::RowDescription
+      @cache.write_bytes frame.fields.size, ENDIAN
+      frame.fields.map do |c|
+        @cache.write_bytes c.type_oid, ENDIAN
+        @cache.write_bytes c.name.size, ENDIAN
+        @cache.write c.name.to_slice
+        Column.new c.name, c.type_oid
+      end
+    rescue ex
+      @cache.cancel
+      raise ex
+    end
+
+    private def cache_query
+      size = @cache.read_bytes Int32, ENDIAN
+      Array.new(size) do
+        oid = @cache.read_bytes Int32, ENDIAN
+        nsize = @cache.read_bytes Int32, ENDIAN
+        name = @cache.read_string nsize
+        Column.new name, oid
+      end
+    end
+
+    private def db_next_row
+      t1 = @t1
+      if t1
+        @cache.cancel if (Time.monotonic-t1).total_seconds < @min_query_time
+        @t1 = nil
+      end
+
+      conn = @conn.conn
+      if conn.read_next_row_start
+        conn.read_i32 # frame size
+        @numcols = conn.read_i16
       else
-        cache.each_line do |row|
-          break if remaining_rows == 0
-          remaining_rows -= 1
-          yield row
+        conn.expect_frame PQ::Frame::ReadyForQuery
+        @numcols = -1
+      end
+    rescue ex
+      @cache.cancel
+      raise ex
+    end
+
+    def next
+      return false if @numcols < 0
+      raise "Not all values have been read" if @numcols > 0
+      if cached?
+        @numcols = @cache.peek.size > 0 ? columns.size : -1
+      else
+        db_next_row
+      end
+      @row += 1 if @numcols >= 0
+      @numcols >= 0
+    end
+
+    def db_read
+      size = @conn.conn.read_i32
+      @cache.write_bytes size, ENDIAN unless @cache.closed?
+      if size == -1
+        nil
+      else
+        bytes = @conn.conn.read_bytes size
+        @cache.write bytes unless @cache.closed?
+        String.new bytes
+      end
+    rescue ex
+      @cache.cancel
+      raise ex
+    end
+
+    def cache_read
+      size = @cache.read_bytes Int32, ENDIAN
+      if size == -1
+        nil
+      else
+        @cache.read_string size
+      end
+    end
+
+    def read : String?
+      raise "Nothing to read" if @numcols < 1
+      @numcols -= 1
+      if cached?
+        cache_read
+      else
+        db_read
+      end
+    end
+
+    def close
+      # Fill the cache till we've reached max_rows
+      if !cached? && !@cache.closed?
+        while @numcols != -1 && @row <= @max_rows
+          while @numcols > 0
+            read
+          end
+          db_next_row
+          @row += 1
         end
       end
-      !cache.writer
-    ensure
-      cache.cancel
+      @cache.close unless @cache.closed?
+
+      # If we still haven't read all rows yet, there's a good chance someone
+      # forgot a LIMIT and we'll be receiving far too many rows. In that case
+      # it's likely faster to disconnect than to consume all rows.
+      @conn.close if !cached? && @numcols != -1
     end
+  end
+
+  # Execute the query, transparently using a cache. The returned object is
+  # similar to a DB::ResultSet and must be .close'd after use.
+  #
+  # Why all this custom code? The cystal-pg ResultSet API uses the binary
+  # protocol to transfer query results, which is efficient, but means that we
+  # are responsible for decoding and formatting every type, which we can't
+  # really be expected to do. I've also experimented with using COPY, which
+  # additionally provides a convenient format for caching, but TSV is not as
+  # efficient or convenient to parse as a simple binary protocol.
+  def execute(ctx)
+    cache_rows = {
+      ctx.config.max_table_rows+1,
+      ctx.config.max_export_rows
+    }.reduce {|acc, v| acc > v ? acc : v}
+    Results.new input, cache_rows, ctx.config.min_query_time, ctx.db, ctx.storage.cache "sql:#{input}"
   end
 
   def internal_explain(db)
@@ -497,14 +619,25 @@ end
 # Embedding HTML as strings is garbage, but at least we get to create useful abstractions this way.
 # Might want to look into using a HTML builder shard to clean this up, but I'm never enthusiastic about adding dependencies.
 module HTML
-  # Convenient wrapper to use HTML.escape in an io writer.
-  # Might be more efficient to write this as an io->io filter instead.
+
+  # More convenient and efficient alternative to HTML.escape()
   struct Escape
-    def initialize(@s : String); end
-    def to_s(io); HTML.escape @s, io; end
+    def initialize(@s : String, @br : Bool); end
+    def to_s(io)
+      @s.each_byte do |b|
+        case b
+        when 10; io << (@br ? "<br>" : '\n')
+        when 34; io << "&quot;"
+        when 38; io << "&amp;"
+        when 60; io << "&lt;"
+        when 62; io << "&gt;"
+        else io.write_byte b
+        end
+      end
+    end
   end
 
-  def self.esc(s); Escape.new(s); end
+  def self.esc(s, br : Bool = false); Escape.new(s, br); end
 
   def self.sql_error(io, ex)
     io << "<h1>SQL error</h1>"
@@ -518,60 +651,37 @@ module HTML
     def to_s(io)
       return if @query.sql == ""
       # TODO: Format URLs, summarize large or multiline columns?
-      num = 0
       t1 = Time.monotonic
-      columns = @query.columns @ctx.db
-      return if columns.size == 0
-      cached = @query.execute(@ctx, @ctx.config.max_table_rows+1) do |row|
-        if num == 0
-          io << %{<table class="stripe results"><thead><tr>}
-          columns.each do |c|
-            io << "<th" << (c.int ? %{ class="int"} : "") << ">"
-            io << HTML.esc(c.name) << "</th>"
-          end
-          io << "</tr></thead><tbody>"
-        end
-        next if num >= @ctx.config.max_table_rows
-        num += 1
+      results = @query.execute @ctx
 
-        # We're doing a lot of tiny little writes here; using a string builder
-        # as intermediate writer is somewhat faster than writing to 'io'
-        # directly, especially when it's a Gzip writer.
-        io << String.build do |io|
-          io << "\n<tr>"
-          col = 0
-          esc = false
-          io << "<td" << (columns[col].int ? %{ class="int"} : "") << ">"
-          row.each_byte do |b|
-            if esc
-              esc = false
-              case b
-              when 78; io << "<em>null</em>"
-              when 110; io << "<br>"
-              when 116; io << '\t'
-              else io.write_byte b
-              end
-            else
-              case b
-              when 92; esc = true
-              when 9
-                io << "</td>"
-                col += 1
-                io << "<td" << (columns[col].int ? %{ class="int"} : "") << ">"
-              when 38; io << "&amp;"
-              when 60; io << "&lt;"
-                # No need to escape > or " in this context
-              else io.write_byte b
-              end
-            end
-          end
-          io << "</td></tr>"
-        end
+      io << %{<table class="stripe results"><thead><tr>}
+      results.columns.each do |c|
+        io << "<th" << (false ? %{ class="int"} : "") << ">" # TODO: check type
+        io << HTML.esc(c.name) << "</th>"
       end
+      io << "</tr></thead><tbody>"
+
+      while results.row < @ctx.config.max_table_rows && results.next
+        io << "\n<tr>"
+        col = 0
+        esc = false
+        results.columns.each do
+          val = results.read
+          io << "<td" << (false ? %{ class="int"} : "") << ">" # TODO: check type
+          if val
+            io << HTML.esc(val, true)
+          else
+            io << "<em>null</em>"
+          end
+          io << "</td>"
+        end
+        io << "</tr>"
+      end
+      num = results.row
       io << "\n</tbody></table><p>"
-      io << "Limited to " if num >= @ctx.config.max_table_rows
+      io << "Limited to " if results.next
       io << num << " results"
-      if cached
+      if results.cached?
         io << " (cached)"
       else
         io << " in " << (Time.monotonic - t1).total_seconds << " seconds."
@@ -579,6 +689,8 @@ module HTML
       io << "</p>"
     rescue ex : PQ::PQError
       return HTML.sql_error io, ex
+    ensure
+      results.close if results
     end
   end
 
@@ -1084,12 +1196,23 @@ class Context
     @res << "404 Page Not Found"
   end
 
+  # Dumb IO::Buffered wrapper around another IO.
+  class Output < IO
+    include IO::Buffered
+    def initialize(@low : IO); end
+    def unbuffered_write(slice : Bytes) : Nil; @low.write slice; end
+    def unbuffered_read(slice : Bytes) : NoReturn; raise "No reading from an Output"; end
+    def unbuffered_flush : Nil; @low.flush; end
+    def unbuffered_rewind : NoReturn; raise "No rewinding an Output" end
+    def unbuffered_close : Nil; @low.close; end
+  end
+
   def compress_out
     if req.headers["Accept-Encoding"]?.try {|v| v =~ /gzip/}
       @res.headers["Content-Encoding"] = "gzip"
-      Compress::Gzip::Writer.new res, 3
+      Output.new Compress::Gzip::Writer.new res, 3
     else
-      @res
+      Output.new @res
     end
   end
 
@@ -1098,76 +1221,59 @@ class Context
     res.headers["Content-Type"] = mime
     res.headers["Content-Disposition"] = %{attachment; filename="#{query.id || "query"}-#{Time.utc.to_s("%FT%H%M%S")}.#{ext}"}
     begin
-      query.execute(self, config.max_export_rows) {|row| yield io, row}
+      results = query.execute self
+      yield io, results
     rescue ex
       res.status = HTTP::Status::INTERNAL_SERVER_ERROR
       res.headers["Content-Type"] = "text/plain"
       res.headers.delete "Content-Disposition"
       io << "Error during query execution: #{ex.message}\n"
+    ensure
+      results.close if results
     end
     io.close
   end
 
   def export_tsv(query)
-    export_helper(query, "text/tab-separated-values", "tsv") {|io, row| io << row << "\n"}
+    # We *could* just send a COPY command to Postgres directly, but then we
+    # need to reimplement the whole caching layer. Seems easier to emulate the
+    # way that Postgres writes TSV.
+    export_helper(query, "text/tab-separated-values", "tsv") do |io, results|
+      while results.row < self.config.max_export_rows && results.next
+        results.columns.size.times do |i|
+          io << '\t' if i > 0
+          v = results.read
+          if v
+            v.each_byte do |b|
+              case b
+              when 8 ; io << "\\b"
+              when 9 ; io << "\\t"
+              when 10; io << "\\n"
+              when 11; io << "\\v"
+              when 12; io << "\\f"
+              when 13; io << "\\r"
+              else io.write_byte b
+              end
+            end
+          else
+            io << "\\N"
+          end
+        end
+        io << '\n'
+      end
+    end
   end
 
   def export_csv(query)
-    # XXX: SQLPad's CSV export adds a header. Should we?
-    export_helper(query, "text/csv", "csv") do |io, row|
-      # I could use the CSV module here, but then I'd still need to unescape
-      # TSV values. This approach is more code but allocates less.
-      io << String.build do |io|
-        slice = row.to_slice
-        while !slice.empty?
-          if slice[0] == 9
-            slice = slice[1..]
-            io << ','
-          end
-          esc = false
-          needsquote = slice.each do |b|
-            if esc
-              esc = false
-              break true if b == 110 # \n
-              next
-            end
-            case b
-            when 9; break false # \t
-            when 34; break true # "
-            when 44; break true # ,
-            when 92; esc = true # \
-            end
-          end
-          io << '"' if needsquote
-          esc = false
-          bytes = 0
-          slice.each do |b|
-            if esc
-              esc = false
-              case b
-              when 78; # \N, treat as empty string
-              when 98;  io.write_byte 8   # \b
-              when 102; io.write_byte 12  # \f
-              when 114; io.write_byte 13  # \r
-              when 116; io.write_byte 9   # \t
-              when 118; io.write_byte 11  # \v
-              when 110; io.write_byte 10  # \n
-              else io.write_byte b
-              end
-            else
-              case b
-              when 9; break        # \t
-              when 34; io << %{""} # "
-              when 92; esc = true  # \
-              else io.write_byte b
-              end
-            end
-            bytes += 1
-          end
-          io << '"' if needsquote
-          slice = slice[bytes..]
+    export_helper(query, "text/csv", "csv") do |io, results|
+      csv = CSV::Builder.new io
+      csv.row do |r|
+        results.columns.each {|c| r << c.name}
+      end
+      while results.row < self.config.max_export_rows && results.next
+        csv.row do |r|
+          results.columns.each { r << results.read }
         end
-        io << "\r\n"
       end
     end
   end

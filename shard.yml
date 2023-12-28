@@ -5,8 +5,7 @@ version: 0.1.0
 
 dependencies:
   pg:
-    github: 17dec/crystal-pg
-    branch: copyout
+    github: will/crystal-pg
   sqlite3:
     github: crystal-lang/crystal-sqlite3
 
