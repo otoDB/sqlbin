@@ -331,15 +331,13 @@ class Query
   getter id : String?, created : Time?, updated : Time?
   getter user_id : String?, user_name : String?
 
-  @columns : Array(Column)?
+  @@type_oids = Hash(Int32, String).new
 
   enum Visibility
     Private
     Unlisted
     Public
   end
-
-  record Column, name : String, int : Bool
 
   def self.id_to_i(id : String) Int64
     id.to_u64(16).to_i64!
@@ -382,24 +380,6 @@ class Query
 
   def sql
     @input.strip.gsub(/;$/, "") # Not very reliable, won't catch ';-- comment here'
-  end
-
-  # Grab the column names by running the query with a LIMIT 0.
-  # Alternatives I've considered:
-  # - EXPLAIN (VERBOSE): includes the column *expressions*, not their names/aliases.
-  #   Does include cost and row estimates though, still might be useful.
-  # - CREATE TEMPORARY VIEW: slower, prolly can't handle duplicate names, may have other limitations
-  # - PREPARE + pg_prepared_statements: gives result *types* in version 16+, still no names
-  # Why do I need the column names at all? See execute().
-  def columns(db)
-    @columns || begin
-      q = db.query("SELECT * FROM (#{sql}\n) x LIMIT 0").as(PG::ResultSet)
-      @columns = q.column_names.map_with_index do |n, i|
-        Column.new n, q.column_type(i).in?(Int16,Int32,Int64)
-      end
-      q.close
-      @columns.not_nil!
-    end
   end
 
   class Results
@@ -614,6 +594,17 @@ class Query
   def save(ctx)
     Query.id_to_s ctx.storage.save_query self, ctx.user_id, ctx.user_name
   end
+
+  def self.types
+    @@type_oids
+  end
+
+  def self.fetch_types(db)
+    db.query_all("SELECT oid::int, typname FROM pg_catalog.pg_type") do |r|
+      k, v = r.read Int32, String
+      @@type_oids[k] = v
+    end
+  end
 end
 
 # Embedding HTML as strings is garbage, but at least we get to create useful abstractions this way.
@@ -658,7 +649,7 @@ module HTML
 
       io << %{<table class="stripe results"><thead><tr>}
       results.columns.each do |c|
-        io << "<th" << (NUMTYPES[@ctx.type_oids[c.oid]?||""]? ? %{ class="int"} : "") << ">"
+        io << "<th" << (NUMTYPES[Query.types[c.oid]?||""]? ? %{ class="int"} : "") << ">"
         io << HTML.esc(c.name) << "</th>"
       end
       io << "</tr></thead><tbody>"
@@ -669,7 +660,7 @@ module HTML
         esc = false
         results.columns.each do |c|
           val = results.read
-          io << "<td" << (NUMTYPES[@ctx.type_oids[c.oid]?||""]? ? %{ class="int"} : "") << ">"
+          io << "<td" << (NUMTYPES[Query.types[c.oid]?||""]? ? %{ class="int"} : "") << ">"
           if val
             io << HTML.esc(val, true)
           else
@@ -1159,14 +1150,13 @@ end
 
 
 class Context
-  getter config, db, storage, type_oids, req, res
+  getter config, db, storage, req, res
   getter user_id : String, user_name : String
 
   def initialize(
       @config : Conf,
       @db : PG::Connection,
       @storage : Storage,
-      @type_oids : Hash(Int32, String),
       @req : HTTP::Request,
       @res : HTTP::Server::Response)
     @user_id   = config.id_header  .try {|h| @req.headers[h]? || config.id_anon  } || config.id_anon
@@ -1368,8 +1358,6 @@ class Context
   end
 end
 
-type_oids = Hash(Int32, String).new
-
 server = HTTP::Server.new do |context|
   req, res = context.request, context.response
   puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
@@ -1389,7 +1377,7 @@ server = HTTP::Server.new do |context|
   end
 
   db.using_connection do |conn|
-    ctx = Context.new config, conn.as(PG::Connection), storage, type_oids, req, res
+    ctx = Context.new config, conn.as(PG::Connection), storage, req, res
     case req.method
     when "POST"
       ctx.handle_post
@@ -1403,20 +1391,18 @@ server = HTTP::Server.new do |context|
   end
 end
 
+Query.fetch_types db
+spawn do
+  sleep 1.hour
+  Query.fetch_types db
+end
+
 spawn do
   sleep 1.minute
   loop do
     storage.cache_cleanup config.max_age.seconds
     sleep config.check_interval
   end
-end
-
-spawn do
-  db.query_all("SELECT oid::int, typname FROM pg_catalog.pg_type") do |r|
-    k, v = r.read Int32, String
-    type_oids[k] = v
-  end
-  sleep 1.hour
 end
 
 server.bind config.bind
