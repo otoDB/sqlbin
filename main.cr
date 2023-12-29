@@ -5,6 +5,7 @@ require "ini"
 require "db"
 require "pg"
 require "csv"
+require "json"
 require "sqlite3"
 require "http/server"
 require "compress/gzip"
@@ -723,11 +724,13 @@ module HTML
       io << "\
         <p>Select export format:</p>\
         <ul>\
-          <li>" << but("tsv", "TSV") << " - Tab-separated values, the default PostgreSQL COPY output format.</li>\
+          <li>" << but("tsv", "TSV") << " - Tab-separated values, suitable for use with a PostgreSQL COPY command.</li>\
           <li>" << but("csv", "CSV") << " - Comma-separated values, the shitty format everyone still uses.</li>\
+          <li>" << but("json", "JSON") << " - Convenient for scripting, not very efficient with large results.</li>\
         </ul>\
         <p><small>\
-          (More formats will be added later. Exported data is truncated to the first " << @ctx.config.max_export_rows.format << " rows)\
+          (Exported data is truncated to the first " << @ctx.config.max_export_rows.format << " rows. \
+          JSON output is incorrect if the query has duplicate column names)\
         </small></p>"
     end
   end
@@ -1276,10 +1279,47 @@ class Context
     end
   end
 
+  def export_json(query)
+    export_helper(query, "application/json", "json") do |io, results|
+      io << "["
+      while results.row < self.config.max_export_rows && results.next
+        io << ',' if results.row > 1
+        io << "\n{"
+        results.columns.each_with_index do |c, i|
+          io << ',' if i > 0
+          c.name.to_json io
+          io << ':'
+          val = results.read
+          unless val
+            io << "null"
+            next
+          end
+          # TODO: Arrays? Not super easy to implement, people can always convert to a json type instead.
+          case Query.types[c.oid]?
+          when "json", "jsonb", "int2", "int4", "int8", "oid"
+            io << val
+          when "float4", "float8", "numeric"
+            # Postgres support these special values but JSON doesn't, format these as string instead.
+            # I *think* all other values are already formatted correctly.
+            case val
+            when "NaN", "Infinity", "-Infinity" then val.to_json io
+            else io << val
+            end
+          else
+            val.to_json io
+          end
+        end
+        io << '}'
+      end
+      io << "\n]"
+    end
+  end
+
   def export(query, format)
     case format
     when "tsv"; export_tsv query
     when "csv"; export_csv query
+    when "json"; export_json query
     else not_found
     end
   end
@@ -1329,7 +1369,7 @@ class Context
     when "/schema"
       HTML::Render.new(self, HTML::SchemaPage.new self).write @res
 
-    when /^\/([0-9a-f]{16})(?:\/([tegxd])|\.(tsv|csv))?$/
+    when /^\/([0-9a-f]{16})(?:\/([tegxd])|\.(tsv|csv|json))?$/
       begin
         query = Query.new storage, $1
       rescue ex
