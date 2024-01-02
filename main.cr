@@ -860,7 +860,7 @@ module HTML
           io << %{<button type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
           io << t.label << %{</button>}
           t.params.each do |p|
-            io << %{<input type="hidden" name="#{p}" value="#{params[p]}">} if params[p]?
+            io << %{<input type="hidden" name="} << p << %{" value="} << HTML.esc(params[p]) << %{">} if params[p]?
           end if t != tab && t.responds_to? :params
         end
         if tab.in?(QueryTable, QueryExplain, QueryGraph)
