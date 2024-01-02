@@ -34,11 +34,11 @@ class PG::Connection
 end
 
 class Conf
-  getter db : String, storage : String, bind
+  getter db : String, storage : String, bind, gnuplot_path : String?
   getter id_anon, name_anon
   getter id_header : String?, name_header : String?
   getter min_query_time : Float32, check_interval : UInt32, max_age : UInt32
-  getter max_table_rows : UInt32, max_export_rows : UInt32, queries_per_page : UInt32, about : String?
+  getter max_table_rows : UInt32, max_plot_rows : UInt32, max_export_rows : UInt32, queries_per_page : UInt32, about : String?
 
   def initialize(path)
     conf = INI.parse File.open path
@@ -46,6 +46,7 @@ class Conf
     @db = server["db"]? || raise "Missing 'db' setting"
     @storage = server["storage"]? || raise "Missing 'storage' setting"
     @bind = server["bind"]? || "tcp://127.0.0.1:8000/"
+    @gnuplot_path = server["gnuplot_path"]?
 
     user = conf["user"]? || {} of String => String
     @id_anon = user["id_anon"]? || "anonymous"
@@ -60,6 +61,7 @@ class Conf
 
     ui = conf["ui"]? || {} of String => String
     @max_table_rows = (ui["max_table_rows"]? || "10000").to_u32? || raise "Invalid value for ui.max_table_rows"
+    @max_plot_rows = (ui["max_plot_rows"]? || "10000").to_u32? || raise "Invalid value for ui.max_plot_rows"
     @max_export_rows = (ui["max_export_rows"]? || "100000").to_u32? || raise "Invalid value for ui.max_export_rows"
     @queries_per_page = (ui["queries_per_page"]? || "100").to_u32? || raise "Invalid value for ui.queries_per_page"
     @about = ui["about"]?
@@ -327,6 +329,11 @@ storage = Storage.new config.storage
 
 class Query
   getter input, title, vis, save : Int64?
+  getter plot, gw, gh
+
+  @plot : String = ""
+  @gw : Int32 = 800
+  @gh : Int32 = 600
 
   # string when viewing, nil when editing
   getter id : String?, created : Time?, updated : Time?
@@ -376,7 +383,9 @@ class Query
 
   # For query params shared between read-only and editable queries
   private def load_params(params)
-    # (None currently)
+    @plot = params["plot"]? || ""
+    @gw = ((params["gw"]? || "800").to_i32? || 800).clamp 50, 3000
+    @gh = ((params["gh"]? || "600").to_i32? || 600).clamp 50, 3000
   end
 
   def sql
@@ -544,6 +553,7 @@ class Query
   def execute(ctx)
     cache_rows = {
       ctx.config.max_table_rows+1,
+      ctx.config.max_plot_rows,
       ctx.config.max_export_rows
     }.reduce {|acc, v| acc > v ? acc : v}
     Results.new input, cache_rows, ctx.config.min_query_time, ctx.db, ctx.storage.cache "sql:#{input}"
@@ -579,7 +589,9 @@ class Query
   # Fields stored in the "params" column
   def stored_params
     p = URI::Params.new
-    # (None currently)
+    p["plot"] = self.plot
+    p["gw"] = self.gw.to_s
+    p["gh"] = self.gh.to_s
     p
   end
 
@@ -707,8 +719,99 @@ module HTML
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 'g'; end
     def self.label; "Graph"; end
+    def self.params; ["plot", "gw", "gh"]; end
+    def pre_header(io)
+      io << %{<button class="hidden" type="submit" name="tab" value="g"></button>}
+    end
+
+    def write_val(val, io)
+      if val == nil
+        io << %{""}
+      elsif val && val.index /[\b\v\f\r\n\t "]/
+        io << '"'
+        val.each_byte do |b|
+          case b
+          when 34; io << '\'' # ", unclear how to escape
+          when 8,9,10,11,12,13; io << ' ' # various forms of whitespace and newlines
+          else io.write_byte b
+          end
+        end
+        io << '"'
+      else
+        io << val
+      end
+    end
+
+    def do_plot(path, io)
+      proc = Process.new command: path, args: {"-d"},
+        input: Process::Redirect::Pipe,
+        output: Process::Redirect::Pipe,
+        error: Process::Redirect::Pipe
+
+      errch = Channel(String).new
+      outch = Channel(Nil).new
+      spawn { errch.send proc.error.gets_to_end }
+      spawn { IO.copy proc.output, io; outch.send nil }
+
+      wr = proc.input
+      wr << "set term svg size " << @query.gw << "," << @query.gh << "\n"
+      wr << "set datafile columnheaders\n"
+
+      eod = Random::Secure.hex
+      wr << "$data << EOD" << eod << "\n"
+      results = @query.execute @ctx
+      results.columns.each_with_index do |c, i|
+        wr << ' ' if i > 0
+        write_val c.name, wr
+      end
+      io << '\n'
+      while results.row < @ctx.config.max_plot_rows && results.next
+        results.columns.size.times do |i|
+          wr << ' ' if i > 0
+          write_val results.read, wr
+        end
+        wr << '\n'
+      end
+      results.close
+      wr << "EOD" << eod << "\n"
+
+      wr << @query.plot
+      wr.close
+
+      outch.receive
+      err = errch.receive
+      raise err if err != ""
+    ensure
+      results.close if results
+      if proc
+        proc.terminate graceful: false
+        status = proc.wait
+        raise "gnuplot exited with error: #{status}" if (!err || err == "") && !status.success?
+      end
+    end
+
     def to_s(io)
-      io << "<em>TODO</em>"
+      path = @ctx.config.gnuplot_path
+      unless path
+        io << "<p><em>No gnuplot_path configured, graph functionality disabled.</em></p>"
+        return
+      end
+      io << %{\
+        <fieldset>\
+          <textarea rows="10" name="plot">} << HTML.esc(@query.plot) << %{</textarea>\
+          <br>
+          width: <input type="text" name="gw" value="} << @query.gw << %{"> \
+          height: <input type="text" name="gh" value="} << @query.gh << %{"> \
+          <button type="submit" name="tab" value="g">Update</button>\
+        </fieldset>\
+      } unless @query.id
+      begin
+        do_plot path, io
+      rescue ex : PQ::PQError
+        HTML.sql_error io, ex
+      rescue ex
+        io << "<pre>" << HTML.esc(ex.message.as(String)) << "</pre>"
+      end
     end
   end
 
@@ -831,8 +934,8 @@ module HTML
         tabs.each do |t|
           next if !t.responds_to? :label
           next if t == QuerySave
-          next if t == QueryGraph # TODO: Display when a graph has been configured
-          io << %{<a href="/} << qid << (t == QueryTable ? "" : "/"+t.id) << %{"\
+          next if t == QueryGraph && @query.plot == ""
+          io << %{<a href="/} << qid << (t == QueryTable ? "" : "/"+t.id) << %{" \
             class="tab} << (t == tab ? " sel" : "") << %{">} << t.label << %{</a>}
         end
         io << "<div>"
@@ -866,8 +969,8 @@ module HTML
         if tab.in?(QueryTable, QueryExplain, QueryGraph)
           io << %{<button type="submit" name="tab" value="} << tab.id << %{">Run</button>}
         end
+        io << "</nav>"
       end
-      io << "</nav>"
       io << tab_obj
       io << "</form>" if qid == nil
     end

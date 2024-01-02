@@ -20,6 +20,10 @@ db
     socket, use the following format:
     `postgresql://user:password@/database?host=/path/to/socket`.
 
+    SQLBin lets users run arbitrary queries over this connection, so it is
+    important that the database user does not have more permissions than
+    strictly necessary for querying.
+
 storage
 :   Path where SQLBin can store data and cached queries.
 
@@ -31,6 +35,17 @@ bind
     behind a reverse proxy anyway.
 
     Defaults to `tcp://127.0.0.1:8000/`.
+
+gnuplot\_path
+:   Path to the `gnuplot-sqlbin` binary for graphing functionality. See the
+    *gnuplot/* directory in the SQLBin source repository for instructions on
+    how to build this binary.
+
+    While it is technically possible to use an unmodified gnuplot binary, doing
+    so is wildly insecure and strongly discouraged. Regular gnuplot allows
+    arbitrary shell execution, filesystem access and, for the use case of
+    SQLBin, HTML injection, all of which the custom `gnuplot-sqlbin` build
+    attempts to protect against.
 
 ## `[user]`
 
@@ -86,6 +101,9 @@ max\_age
 max\_table\_rows
 :   Maximum number of query result rows to display in the HTML table. Defaults
     to 10k.
+
+max\_plot\_rows
+:   Maximum number of query result rows to pass to gnuplot. Defaults to 10k.
 
 max\_export\_rows
 :   Maximum number of query result rows to include in the exports. Defaults to
