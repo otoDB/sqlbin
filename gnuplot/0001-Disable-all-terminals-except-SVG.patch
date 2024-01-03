@@ -1,0 +1,360 @@
+From 86a9309f61a7e72eee059126ea0fc62ec055cad2 Mon Sep 17 00:00:00 2001
+From: Yorhel <git@yorhel.nl>
+Date: Wed, 3 Jan 2024 11:32:14 +0100
+Subject: [PATCH 1/4] Disable all terminals except SVG
+
+---
+ src/term.h   | 102 +++++++++++++++++++++++++--------------------------
+ term/svg.trm |   2 +
+ 2 files changed, 53 insertions(+), 51 deletions(-)
+
+diff --git a/src/term.h b/src/term.h
+index 37f01ae1f..5fabf92d2 100644
+--- a/src/term.h
++++ b/src/term.h
+@@ -77,23 +77,23 @@
+  * Sample configuration for a Unix workstation
+  */
+ #ifdef SHORT_TERMLIST
+-# include "dumb.trm"		/* dumb terminal */
++//# include "dumb.trm"		/* dumb terminal */
+ 
+ # ifdef POSTSCRIPT_DRIVER
+ #  ifdef  PSLATEX_DRIVER
+ #   undef PSLATEX_DRIVER
+ #  endif
+-#  include "post.trm"		/* postscript */
++//#  include "post.trm"		/* postscript */
+ # endif
+ 
+ # ifdef X11
+-#  include "x11.trm"		/* X Window system */
++//#  include "x11.trm"		/* X Window system */
+ # endif				/* X11 */
+ # ifdef OS2
+-#  include "pm.trm"		/* OS/2 Presentation Manager */
++//#  include "pm.trm"		/* OS/2 Presentation Manager */
+ # endif
+ # ifdef _WIN32
+-#  include "win.trm"		/* MS-Windows */
++//#  include "win.trm"		/* MS-Windows */
+ # endif
+ #else /* include all applicable terminals not commented out */
+ 
+@@ -103,37 +103,37 @@
+ 
+ /* BeOS */
+ #ifdef __BEOS__
+-# include "be.trm"
++//# include "be.trm"
+ #endif
+ 
+ /* MSDOS with djgpp compiler or _WIN32/Mingw or X11 */
+ #if (defined(DJGPP) && (!defined(DJSVGA) || (DJSVGA != 0))) || defined(HAVE_GRX)
+-# include "djsvga.trm"
++//# include "djsvga.trm"
+ #endif
+ 
+ /****************************************************************************/
+ /* MSDOS with OpenWatcom compiler */
+ #if defined(MSDOS) && defined(__WATCOMC__)
+-# include "pc.trm"
++//# include "pc.trm"
+ #endif
+ /****************************************************************************/
+ 
+ /* Windows */
+ #ifdef _WIN32
+ /* Windows GDI/GDI+/Direct2D */
+-# include "win.trm"
++//# include "win.trm"
+ #endif
+ 
+ /* Apple Mac OS X */
+ #ifdef HAVE_FRAMEWORK_AQUATERM
+ /* support for AquaTerm.app */
+-# include "aquaterm.trm"
++//# include "aquaterm.trm"
+ #endif
+ 
+ /* OS/2 */
+ #ifdef OS2
+ /* presentation manager */
+-# include "pm.trm"
++//# include "pm.trm"
+ #endif /* OS2 */
+ 
+ 
+@@ -150,24 +150,24 @@
+ 
+ /* This is not really a terminal, it generates a help section for */
+ /* using the linux console. */
+-# include "linux-vgagl.trm"
++//# include "linux-vgagl.trm"
+ 
+ /* gpic for groff */
+ #ifdef HAVE_GPIC
+-# include "gpic.trm"
++//# include "gpic.trm"
+ #endif
+ 
+ /* REGIS graphics language */
+ #if defined(HAVE_REGIS)
+-# include "regis.trm"
++//# include "regis.trm"
+ #endif
+ 
+ #ifdef WITH_TEKTRONIX
+     /* Tektronix 4106, 4107, 4109 and 420x terminals */
+-#   include "t410x.trm"
++//#   include "t410x.trm"
+ 
+     /* a Tek 4010 and others including VT-style */
+-#   include "tek.trm"
++//#   include "tek.trm"
+ #endif
+ 
+ 
+@@ -179,8 +179,8 @@
+ /* These terminals can be used on any system */
+ 
+ #ifdef X11
+-# include "x11.trm"		/* X Window System */
+-# include "xlib.trm"		/* dumps x11 commands to gpoutfile */
++//# include "x11.trm"		/* X Window System */
++//# include "xlib.trm"		/* dumps x11 commands to gpoutfile */
+ #endif
+ 
+ /* Adobe Illustrator Format */
+@@ -195,30 +195,30 @@
+ #endif
+ 
+ /* HTML Canvas terminal */
+-#include "canvas.trm"
++//#include "canvas.trm"
+ 
+ /* Computer Graphics Metafile (eg ms office) */
+-#include "cgm.trm"
++//#include "cgm.trm"
+ 
+ /* CorelDraw! eps format */
+ /* #include "corel.trm"  */
+ 
+ /* debugging terminal */
+ #ifdef DEBUG
+-# include "debug.trm"
++//# include "debug.trm"
+ #endif
+ 
+ /* dumb terminal */
+-#include "dumb.trm"
++//#include "dumb.trm"
+ 
+ /* caca: color ascii art terminal using libcaca */
+ #ifdef HAVE_LIBCACA
+-# include "caca.trm"
++//# include "caca.trm"
+ #endif
+ 
+ /* pseudo-graphics using block or Braille characters */
+ #ifndef NO_BITMAP_SUPPORT
+-# include "block.trm"
++//# include "block.trm"
+ #endif
+ 
+ /* Legacy terminal for export to AutoCad (Release 10.x)
+@@ -227,10 +227,10 @@
+  * Someone please update this terminal to adhere to a newer DXF standard!
+  * http://images.autodesk.com/adsk/files/autocad_2012_pdf_dxf-reference_enu.pdf
+  */
+-#include "dxf.trm"
++//#include "dxf.trm"
+ 
+ /* Enhanced Metafile Format driver */
+-#include "emf.trm"
++//#include "emf.trm"
+ 
+ /* Roland DXY800A plotter */
+ /* #include "dxy.trm" */
+@@ -238,7 +238,7 @@
+ /* #include "excl.trm" */
+ 
+ /* fig graphics */
+-#include "fig.trm"
++//#include "fig.trm"
+ 
+ /* geographical info system */
+ /* #include "grass.trm" */
+@@ -250,17 +250,17 @@
+ /* #include "hp2648.trm" */
+ 
+ /* HP7475, HP7220 plotters, and (hopefully) lots of others */
+-#include "hpgl.trm"
++//#include "hpgl.trm"
+ 
+ #ifndef NO_BITMAP_SUPPORT
+ /* HP DeskJet 500 C */
+-#include "hp500c.trm"
++//#include "hp500c.trm"
+ 
+ /* HP Laserjet II */
+-#include "hpljii.trm"
++//#include "hpljii.trm"
+ 
+ /* HP PrintJet */
+-#include "hppj.trm"
++//#include "hppj.trm"
+ 
+ #endif /* NO_BITMAP_SUPPORT */
+ 
+@@ -272,7 +272,7 @@
+ 
+ /* Frame Maker MIF 3.00 format driver */
+ #ifdef HAVE_MIF
+-#include "mif.trm"
++//#include "mif.trm"
+ #endif
+ 
+ /* DEPRECATED since 5.0.6
+@@ -281,12 +281,12 @@
+ /* # include "pdf.trm" */
+ 
+ #if defined(HAVE_GD_PNG) || defined(HAVE_GD_JPEG) || defined(HAVE_GD_GIF)
+-# include "gd.trm"
++//# include "gd.trm"
+ #endif
+ 
+ /* postscript */
+ #ifdef POSTSCRIPT_DRIVER
+-#include "post.trm"
++//#include "post.trm"
+ #endif
+ 
+ /* QMS laser printers */
+@@ -297,16 +297,16 @@
+ 
+ /* x11 tgif tool */
+ #ifdef HAVE_TGIF
+-#include "tgif.trm"
++//#include "tgif.trm"
+ #endif
+ 
+ /* tcl/tk with perl extensions */
+-#include "tkcanvas.trm"
++//#include "tkcanvas.trm"
+ 
+ #ifndef NO_BITMAP_SUPPORT
+ 
+ /* portable bit map */
+-#include "pbm.trm"
++//#include "pbm.trm"
+ 
+ /* wire printers */
+ /* Epson LX-800, Star NL-10, NX-1000 and lots of others */
+@@ -329,7 +329,7 @@
+ #define TANDY60
+ 
+ /* the common driver file for all of these */
+-#include "epson.trm"
++//#include "epson.trm"
+ 
+ #endif /* NO_BITMAP_SUPPORT */
+ 
+@@ -337,31 +337,31 @@
+ 
+ 
+ /* LaTeX2e picture environment */
+-#include "pict2e.trm"
++//#include "pict2e.trm"
+ 
+ /* latex/tex with picture in postscript */
+ #ifdef PSLATEX_DRIVER
+-#include "pslatex.trm"
++//#include "pslatex.trm"
+ #endif
+ 
+ /* LaTeX picture environment with PSTricks macros */
+-#include "pstricks.trm"
++//#include "pstricks.trm"
+ 
+ /* TeXDraw drawing package for LaTeX */
+-#include "texdraw.trm"
++//#include "texdraw.trm"
+ 
+ /* METAFONT */
+ #ifdef WITH_METAFONT
+-#include "metafont.trm"
++//#include "metafont.trm"
+ #endif
+ 
+ /* METAPOST */
+ #ifdef WITH_METAPOST
+-#include "metapost.trm"
++//#include "metapost.trm"
+ #endif
+ 
+ /* ConTeXt */
+-#include "context.trm"
++//#include "context.trm"
+ 
+ /*
+  * DEPRECATED latex terminals no longer built by default
+@@ -383,29 +383,29 @@
+ 
+ 
+ #ifdef USE_GGI_DRIVER
+-# include "ggi.trm"
++//# include "ggi.trm"
+ #endif
+ 
+ /* WXWIDGETS */
+ #ifdef WXWIDGETS
+-# include "wxt.trm"
++//# include "wxt.trm"
+ #endif
+ 
+ #ifdef HAVE_CAIROPDF
+-# include "cairo.trm"
++//# include "cairo.trm"
+ #endif
+ 
+ /* webp must come after cairo */
+ #ifdef HAVE_WEBP
+-# include "webp.trm"
++//# include "webp.trm"
+ #endif
+ 
+ #ifdef HAVE_LUA
+-#include "lua.trm"
++//#include "lua.trm"
+ #endif
+ 
+ #ifdef QTTERM
+-# include "qt.trm"
++//# include "qt.trm"
+ #endif
+ 
+ #endif /* !SHORT_TERMLIST */
+diff --git a/term/svg.trm b/term/svg.trm
+index 1c489f540..7c74ec50e 100644
+--- a/term/svg.trm
++++ b/term/svg.trm
+@@ -2293,6 +2293,7 @@ TERM_TABLE_END (svg_driver)
+ #undef LAST_TERM
+ #define LAST_TERM svg_driver
+ 
++#if 0
+ TERM_TABLE_START (domterm_driver)
+     "domterm", "DomTerm terminal emulator with embedded SVG",
+     0 /* xmax */ , 0 /* ymax */ , 0 /* vchar */ , 0 /* hchar */ ,
+@@ -2326,6 +2327,7 @@ TERM_TABLE_END (domterm_driver)
+ 
+ #undef LAST_TERM
+ #define LAST_TERM domterm_driver
++#endif
+ 
+ #endif /* TERM_TABLE */
+ #endif /* TERM_PROTO_ONLY */
+-- 
+2.41.0
+

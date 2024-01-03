@@ -1,0 +1,55 @@
+From 9bc30c41723e149909ece1c5468bc13c4e1e16c0 Mon Sep 17 00:00:00 2001
+From: Yorhel <git@yorhel.nl>
+Date: Wed, 3 Jan 2024 11:39:00 +0100
+Subject: [PATCH 2/4] SVG output adjustments for SQLBin
+
+The xmldecl is not valid for inline SVG. Doesn't seem to harm much
+either, but better not output it if we can.
+
+The <title> element does nothing except add a useless tooltip.
+The <desc> element is also useless.
+Disable mousing, SQLBin doesn't handle that (yet).
+---
+ term/svg.trm | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/term/svg.trm b/term/svg.trm
+index 7c74ec50e..735d252cf 100644
+--- a/term/svg.trm
++++ b/term/svg.trm
+@@ -566,7 +566,7 @@ SVG_options ()
+ 
+ 	if (equals(c_token, "mouse") || almost_equals(c_token, "mous$ing")) {
+ 	    c_token++;
+-	    SVG_mouseable = TRUE;
++	    //SVG_mouseable = TRUE;
+ 	    continue;
+ 	}
+ 
+@@ -892,7 +892,7 @@ SVG_write_preamble ()
+ 	fprintf(gpoutfile, "\033]72;");
+     }
+ 
+-    if (SVG_emit_doctype)
++    if (0)
+         fprintf (gpoutfile,
+                  "<?xml version=\"1.0\" %s standalone=\"no\"?>\n",
+                  svg_encoding);
+@@ -918,10 +918,10 @@ SVG_write_preamble ()
+     fprintf (gpoutfile, ">\n\n");
+ 
+     /* TODO: It would be nice to print the actual plot title here */
+-    fprintf (gpoutfile, "<title>%s</title>\n", SVG_name ? SVG_name : "Gnuplot");
+-    fprintf (gpoutfile,
+-	     "<desc>Produced by GNUPLOT %s patchlevel %s </desc>\n\n",
+-	     gnuplot_version, gnuplot_patchlevel);
++    //fprintf (gpoutfile, "<title>%s</title>\n", SVG_name ? SVG_name : "Gnuplot");
++    //fprintf (gpoutfile,
++	//     "<desc>Produced by GNUPLOT %s patchlevel %s </desc>\n\n",
++	//     gnuplot_version, gnuplot_patchlevel);
+ 
+ /*
+  * FIXME: This code could be shared with canvas.trm
+-- 
+2.41.0
+
