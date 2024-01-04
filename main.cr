@@ -758,9 +758,24 @@ module HTML
         error: Process::Redirect::Pipe
 
       errch = Channel(String).new
-      outch = Channel(Nil).new
-      spawn { errch.send proc.error.gets_to_end }
-      spawn { IO.copy proc.output, io; outch.send nil }
+      spawn do
+        begin
+          errch.send proc.error.gets_to_end
+        rescue ex
+          errch.send ex.message.as(String)
+        end
+      end
+
+      outch = Channel(Exception?).new
+      spawn do
+        begin
+          IO.copy proc.output, io
+          outch.send nil
+        rescue ex
+          proc.output.skip_to_end
+          outch.send ex
+        end
+      end
 
       wr = proc.input
       wr << "set term svg size " << @query.gw << "," << @query.gh << "\n"
@@ -787,7 +802,8 @@ module HTML
       wr << @query.plot
       wr.close
 
-      outch.receive
+      err = outch.receive
+      raise err if err
       err = errch.receive
       raise err if err != ""
       status = proc.wait
