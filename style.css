@@ -125,6 +125,13 @@ th {
 td, th {
     padding: 1px 7px 1px 3px;
 }
+td.icons {
+    padding: 0 3px;
+}
+td.icons svg {
+    height: 1lh;
+    width: 1lh;
+}
 .results td, .results th {
     font-size: small;
 }

@@ -125,6 +125,10 @@ class Storage
       @db.exec "INSERT INTO globals VALUES (?, ?)", "xsrf_secret", Random::Secure.random_bytes
       ver += 1
     end
+    if ver == 2
+      @db.exec "ALTER TABLE queries ADD COLUMN graph int NOT NULL DEFAULT 0"
+      ver += 1
+    end
     @db.exec "PRAGMA user_version = #{ver}"
   end
 
@@ -139,21 +143,23 @@ class Storage
   def save_query(query, user_id, user_name)
     @db.exec "INSERT INTO users (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", user_id, user_name
     id = query.save || Random::Secure.rand(Int64)
+    params = query.stored_params
     # XXX: While the WHERE clause below will prevent users from overwriting
     # each other's queries, this code still allows someone to save a query
     # with a chosen, non-random, ID. Not really a problem, I guess?
     @db.scalar(%{\
-      INSERT INTO queries (id, visibility, user, title,                                     sql, params) \
-                   VALUES (?1, ?2,         ?3,   coalesce(nullif(?4, ''), 'Unnamed query'), ?5,  ?6) \
+      INSERT INTO queries (id, visibility, user, title,                                     sql, graph, params) \
+                   VALUES (?1, ?2,         ?3,   coalesce(nullif(?4, ''), 'Unnamed query'), ?5,  ?6,    ?7) \
       ON CONFLICT (id) DO UPDATE SET \
         updated = unixepoch('now'), \
         visibility = ?2, \
         title = coalesce(nullif(?4, ''), title), \
         sql = ?5, \
-        params = ?6
+        graph = ?6, \
+        params = ?7
       WHERE user = ?3
       RETURNING id\
-    }, id, query.vis.value, user_id, query.title, query.input, query.stored_params.to_s).as(Int64)
+    }, id, query.vis.value, user_id, query.title, query.input, params["plot"]? ? 1 : 0, params.to_s).as(Int64)
   end
 
   def load_query(id)
@@ -169,19 +175,20 @@ class Storage
     @db.exec "DELETE FROM queries WHERE id = ?1", id
   end
 
-  private def internal_queries(sel : String, order : String? = nil, visibility : Int32? = nil, user : String? = nil, search : String? = nil, limit : Int64? = nil, offset : Int64? = nil)
+  private def internal_queries(sel : String, order : String? = nil, visibility : Int32? = nil, graph : Bool? = nil, user : String? = nil, search : String? = nil, limit : Int64? = nil, offset : Int64? = nil)
     @db.query "\
       SELECT #{sel} \
         FROM queries q \
         JOIN users u ON u.id = q.user \
-       WHERE (1 IN(1,?1,?2,?3,?4,?5))
+       WHERE (1 IN(1,?1,?2,?3,?4,?5,?6))
              #{user ? "AND q.user = ?1" : ""} \
              #{visibility ? "AND q.visibility = ?2" : ""} \
-             #{search ? "AND (q.title REGEXP ?3 OR q.sql REGEXP ?3)" : ""} \
+             #{graph != nil ? "AND q.graph = ?3" : ""} \
+             #{search ? "AND (q.title REGEXP ?4 OR q.sql REGEXP ?4)" : ""} \
              #{order ? "ORDER BY #{order}" : ""} \
-             #{limit ? "LIMIT ?4" : ""} \
-             #{offset ? "OFFSET ?5" : ""}",
-       user, visibility, search, limit, offset
+             #{limit ? "LIMIT ?5" : ""} \
+             #{offset ? "OFFSET ?6" : ""}",
+       user, visibility, graph, search, limit, offset
   end
 
   def queries(**args)
@@ -193,9 +200,9 @@ class Storage
   end
 
   def queries(**args, &)
-    q = internal_queries "q.id, q.visibility, q.title, q.created, q.updated, q.user, u.name", **args
+    q = internal_queries "q.id, q.visibility, q.title, q.graph, q.created, q.updated, q.user, u.name", **args
     q.each do
-      yield q.read id: Int64, visibility: Int32, title: String, created: Int64, updated: Int64, user_id: String, user_name: String
+      yield q.read id: Int64, visibility: Int32, title: String, graph: Int64, created: Int64, updated: Int64, user_id: String, user_name: String
     end
     q.close
   end
@@ -392,6 +399,30 @@ class Query
     @input.strip.gsub(/;$/, "") # Not very reliable, won't catch ';-- comment here'
   end
 
+  # Fields stored in the "params" column
+  def stored_params
+    p = URI::Params.new
+    if self.plot != ""
+      p["plot"] = self.plot
+      p["gw"] = self.gw.to_s
+      p["gh"] = self.gh.to_s
+    end
+    p
+  end
+
+  # Fields passed around in our form (excluding "sql")
+  def form_params
+    p = stored_params
+    p["vis"] = vis.value.to_s if vis != Visibility::Public
+    p["title"] = title if title != ""
+    save.try {|s| p["save"] = Query.id_to_s s}
+    p
+  end
+
+  def save(ctx)
+    Query.id_to_s ctx.storage.save_query self, ctx.user_id, ctx.user_name
+  end
+
   class Results
     getter columns : Array(Column)
     getter row : UInt32
@@ -584,28 +615,6 @@ class Query
     ensure
       cache.cancel
     end
-  end
-
-  # Fields stored in the "params" column
-  def stored_params
-    p = URI::Params.new
-    p["plot"] = self.plot
-    p["gw"] = self.gw.to_s
-    p["gh"] = self.gh.to_s
-    p
-  end
-
-  # Fields passed around in our form (excluding "sql")
-  def form_params
-    p = stored_params
-    p["vis"] = vis.value.to_s if vis != Visibility::Public
-    p["title"] = title if title != ""
-    save.try {|s| p["save"] = Query.id_to_s s}
-    p
-  end
-
-  def save(ctx)
-    Query.id_to_s ctx.storage.save_query self, ctx.user_id, ctx.user_name
   end
 
   def self.types
@@ -971,7 +980,11 @@ module HTML
         end
         io << "</nav>"
       end
-      io << tab_obj
+      if @query.sql == ""
+        io << "<p><em>Empty query.<em></p>"
+      else
+        io << tab_obj
+      end
       io << "</form>" if qid == nil
     end
   end
@@ -996,6 +1009,7 @@ module HTML
       args = {
         user: @user_id,
         visibility: own ? (@ctx.query_params["v"]?||"").to_i?.try {|v| v.clamp(0,2)} : 2,
+        graph: @ctx.query_params["g"]?.try {|v| v == "" ? nil : v != "0"},
         search: !search || search == "" ? nil : %{(?i:#{search})},
       }
       total = @ctx.storage.queries **args
@@ -1017,6 +1031,11 @@ module HTML
             <option value="cd"} << (@ctx.query_params["s"]? == "cd" ? " selected" : "") << %{>Newest</option>\
             <option value="ca"} << (@ctx.query_params["s"]? == "ca" ? " selected" : "") << %{>Oldest</option>\
             <option value="ta"} << (@ctx.query_params["s"]? == "ta" ? " selected" : "") << %{>Title</option>\
+          </select>\
+          <select name="g">\
+            <option value="">Any</option>\
+            <option value="0"} << (@ctx.query_params["g"]? == "0" ? " selected" : "") << %{>No graph</option>\
+            <option value="1"} << (@ctx.query_params["g"]? == "1" ? " selected" : "") << %{>Has graph</option>\
           </select>}
       if own
         io << %{
@@ -1047,7 +1066,8 @@ module HTML
             <th>Updated</th>}
       io << "<th>Visibility</th>" if own
       io << "<th>User</th>" if !@user_id
-      io << "<th>Title</th>\
+      io << "<th></th>\
+            <th>Title</th>\
           </tr></thead>\
           <tbody>"
       order = case @ctx.query_params["s"]?
@@ -1061,6 +1081,13 @@ module HTML
           <td>" << Time.unix(row[:updated]).to_s("%F") << "</td>"
         io << "<td>" << Query::Visibility.new(row[:visibility]) << "</td>" if own
         io << %{<td><a href="/~} << row[:user_id] << %{">} << row[:user_name] << %{</a></td>} if !@user_id
+        if row[:graph] != 0
+          io << %{<td class="icons"><a title="Graph" href="/} << Query.id_to_s(row[:id]) << %{/g">\
+              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>\
+            </a></td>}
+        else
+          io << "<td></td>"
+        end
         io << %{\
           <td><a href="/} << Query.id_to_s(row[:id]) << %{">} << HTML.esc(row[:title]) << "</a></td>\
           </tr>"
