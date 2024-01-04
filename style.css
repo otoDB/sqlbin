@@ -31,14 +31,15 @@ textarea {
     width: 100%;
 }
 nav {
-    background: #ddd;
+    border-bottom: 1px solid #000;
     display: flex;
     padding: 0px 10px;
 }
 nav .tab {
-    background: #ddd;
+    background: none;
     padding: 3px 5px;
-    border: 0;
+    border: 1px solid transparent;
+    border-bottom: 0;
     cursor: pointer;
     color: #000;
     text-decoration: none;
@@ -46,7 +47,9 @@ nav .tab {
     font-family: sans-serif;
 }
 nav .tab:hover, nav .sel {
-    background: #fff;
+    background: #eee;
+    border: 1px solid #666;
+    border-bottom: 0;
 }
 nav :not(.tab) {
     margin-left: auto;
@@ -56,33 +59,11 @@ h2, h3 {
     margin: 5px 0 10px 10px;
 }
 .query h2 {
-    display: inline-block;
+    margin-bottom: 0;
 }
-summary {
-    cursor: pointer;
-    list-style-type: none;
-}
-summary::before {
-    content: '🞂';
-    position: absolute;
-    left: -15px;
-    font-family: monospace;
-}
-summary::-webkit-details-marker {
-    display: none;
-}
-details[open] summary::before {
-    content: '🞃';
-}
-details {
-    position: relative;
-    margin: 3px 0 10px 20px;
-}
-details pre {
-    margin: 0;
-}
-details[open] .ellipsis {
-    display: none;
+p.sub {
+    margin: 0 0 10px 20px;
+    font-size: small;
 }
 
 nav form {

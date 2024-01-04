@@ -653,8 +653,17 @@ module HTML
   def self.esc(s, br : Bool = false); Escape.new(s, br); end
 
   def self.sql_error(io, ex)
-    io << "<h1>SQL error</h1>"
+    io << "<h2>SQL error</h2>"
     io << "<p>" << esc(ex.message.as(String)) << "</p>"
+  end
+
+  struct QuerySQL
+    def initialize(@ctx : Context, @query : Query); end
+    def self.id; 'q'; end
+    def self.label; "SQL"; end
+    def to_s(io)
+      io << %{<pre>} << HTML.esc(@query.input) << %{</pre>}
+    end
   end
 
   struct QueryTable
@@ -916,7 +925,7 @@ module HTML
     def to_s(io)
       return if @query.user_id != @ctx.user_id
       io << %{\
-        <h1>Delete query</h1>\
+        <h2>Delete query</h2>\
         <form method="POST" action="/delete">\
         <input type="hidden" name="xsrf" value="} << @ctx.xsrf_token << %{">\
         <p>Are you sure?</p>\
@@ -930,34 +939,22 @@ module HTML
     def html_class; "query" end
     def title; @query.id ? @query.title : "New query" end
     def to_s(io)
-      tabs = [QueryTable, QueryExplain, QueryGraph, QueryExport, QuerySave, QueryDelete]
-      tab = tabs.find(tabs[0]) {|t| t.id == @ctx.query_params["tab"]?.try(&.[0]?) }
+      tabs = @query.id ?
+        [QueryTable, QueryGraph, QuerySQL, QueryExplain, QueryExport, QueryDelete] :
+        [QueryTable, QueryGraph, QueryExplain, QueryExport, QuerySave]
+      tab = tabs.find(QueryTable) {|t| t.id == @ctx.query_params["tab"]?.try(&.[0]?) }
       tab_obj = tab.new @ctx, @query
       params = @query.form_params
       qid = @query.id
       if qid
         io << %{\
-          <h2>} << HTML.esc(@query.title) << %{</h2> \
-          <small>by <a href="/~} << HTML.esc(@query.user_id||"") << %{">} << HTML.esc(@query.user_name||"") << %{</a> \
-          on } << @query.created.not_nil!.to_s("%F")
+          <h2>} << HTML.esc(@query.title) << %{</h2>\
+          <p class="sub">by <a href="/~} << HTML.esc(@query.user_id||"") << %{">} << HTML.esc(@query.user_name||"") << %{</a> \
+            on } << @query.created.not_nil!.to_s("%F")
         io << " last modified " << @query.updated.not_nil!.to_s("%F") if @query.created.not_nil!.date != @query.updated.not_nil!.date
-        io << "</small>"
-        if @query.input.count('\n') > 4
-          io << %{
-            <details>\
-              <summary>\
-                <pre>} << HTML.esc(@query.input.split("\n")[0..2].join("\n")) << %{</pre>\
-                <pre class="ellipsis">[...]</pre>
-              </summary>\
-              <pre>} << HTML.esc(@query.input.split("\n")[3..].join("\n")) << %{</pre>\
-            </details>}
-        else
-          io << "<pre>" << HTML.esc(@query.input) << "</pre>"
-        end
-        io << "<nav>"
+        io << "</p><nav>"
         tabs.each do |t|
           next if !t.responds_to? :label
-          next if t == QuerySave
           next if t == QueryGraph && @query.plot == ""
           io << %{<a href="/} << qid << (t == QueryTable ? "" : "/"+t.id) << %{" \
             class="tab} << (t == tab ? " sel" : "") << %{">} << t.label << %{</a>}
@@ -1514,7 +1511,7 @@ class Context
     when "/schema"
       HTML::Render.new(self, HTML::SchemaPage.new self).write @res
 
-    when /^\/([0-9a-f]{16})(?:\/([tegxd])|\.(tsv|csv|json))?$/
+    when /^\/([0-9a-f]{16})(?:\/([qtegxd])|\.(tsv|csv|json))?$/
       begin
         query = Query.new storage, $1
       rescue ex
