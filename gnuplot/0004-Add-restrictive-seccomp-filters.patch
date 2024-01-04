@@ -1,4 +1,4 @@
-From ceb219971503a14702a045093247e779597f1958 Mon Sep 17 00:00:00 2001
+From 69d88870f357b3f628c3ad1b09b0f95af945c56a Mon Sep 17 00:00:00 2001
 From: Yorhel <git@yorhel.nl>
 Date: Wed, 3 Jan 2024 14:33:46 +0100
 Subject: [PATCH 4/4] Add restrictive seccomp filters
@@ -7,8 +7,8 @@ This pretty much cripples gnuplot for anything that isn't
 non-interactive plotting through stdio.
 ---
  configure.ac |  5 +++++
- src/plot.c   | 36 ++++++++++++++++++++++++++++++++++++
- 2 files changed, 41 insertions(+)
+ src/plot.c   | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 48 insertions(+)
 
 diff --git a/configure.ac b/configure.ac
 index 547499d51..5325c4574 100644
@@ -27,15 +27,16 @@ index 547499d51..5325c4574 100644
  AM_CONDITIONAL(HAVE_LRELEASE, test "${LRELEASE}" != no)
  
 diff --git a/src/plot.c b/src/plot.c
-index 146696be8..2f919061d 100644
+index 146696be8..42ae4b884 100644
 --- a/src/plot.c
 +++ b/src/plot.c
-@@ -206,6 +206,37 @@ bail_to_command_line()
+@@ -206,6 +206,44 @@ bail_to_command_line()
  	LONGJMP(command_line_env, TRUE);
  }
  
 +#include <seccomp.h>
 +#include <fcntl.h>
++#include <sys/mman.h>
 +
 +void
 +setup_seccomp()
@@ -47,6 +48,12 @@ index 146696be8..2f919061d 100644
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(exit_group), 0)) goto err;
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(exit), 0)) goto err;
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(brk), 0)) goto err;
++    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(mmap), 2,
++        SCMP_A2_32(SCMP_CMP_EQ, PROT_READ|PROT_WRITE),
++        SCMP_A4_32(SCMP_CMP_EQ, -1)
++    )) goto err;
++    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(mremap), 0)) goto err;
++    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(munmap), 0)) goto err;
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(rt_sigaction), 0)) goto err;
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(rt_sigprocmask), 0)) goto err;
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(read), 1, SCMP_A0(SCMP_CMP_EQ, 0))) goto err;
@@ -68,7 +75,7 @@ index 146696be8..2f919061d 100644
  #if defined(_WIN32)
  int
  gnu_main(int argc_orig, char **argv)
-@@ -596,6 +627,11 @@ main(int argc_orig, char **argv)
+@@ -596,6 +634,11 @@ main(int argc_orig, char **argv)
  	}
      }
  
