@@ -657,6 +657,50 @@ module HTML
     io << "<p>" << esc(ex.message.as(String)) << "</p>"
   end
 
+  def self.gnuplot(path, io)
+    proc = Process.new command: path, args: {"-d"},
+      input: Process::Redirect::Pipe,
+      output: Process::Redirect::Pipe,
+      error: Process::Redirect::Pipe
+
+    errch = Channel(String).new
+    spawn do
+      begin
+        errch.send proc.error.gets_to_end
+      rescue ex
+        errch.send ex.message.as(String)
+      end
+    end
+
+    outch = Channel(Exception?).new
+    spawn do
+      begin
+        IO.copy proc.output, io
+        outch.send nil
+      rescue ex
+        proc.output.skip_to_end
+        outch.send ex
+      end
+    end
+
+    yield proc.input
+    proc.input.close
+
+    err = outch.receive
+    raise err if err
+    err = errch.receive
+    raise err if err != ""
+    status = proc.wait
+    raise "gnuplot exited with error: #{status}" if (!err || err == "") && !status.success?
+  rescue ex
+    io << "<pre>" << HTML.esc(ex.message.as(String)) << "</pre>"
+  ensure
+    if proc && !status
+      proc.terminate graceful: false
+      proc.wait
+    end
+  end
+
   struct QuerySQL
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 'q'; end
@@ -760,75 +804,6 @@ module HTML
       end
     end
 
-    def do_plot(path, io)
-      proc = Process.new command: path, args: {"-d"},
-        input: Process::Redirect::Pipe,
-        output: Process::Redirect::Pipe,
-        error: Process::Redirect::Pipe
-
-      errch = Channel(String).new
-      spawn do
-        begin
-          errch.send proc.error.gets_to_end
-        rescue ex
-          errch.send ex.message.as(String)
-        end
-      end
-
-      outch = Channel(Exception?).new
-      spawn do
-        begin
-          IO.copy proc.output, io
-          outch.send nil
-        rescue ex
-          proc.output.skip_to_end
-          outch.send ex
-        end
-      end
-
-      wr = proc.input
-      wr << "set term svg size " << @query.gw << "," << @query.gh << "\n"
-      wr << "set datafile columnheaders\n"
-
-      eod = Random::Secure.hex
-      wr << "$data << EOD" << eod << "\n"
-      results = @query.execute @ctx
-      results.columns.each_with_index do |c, i|
-        wr << ' ' if i > 0
-        write_val c.name, wr
-      end
-      wr << '\n'
-      while results.row < @ctx.config.max_plot_rows && results.next
-        results.columns.size.times do |i|
-          wr << ' ' if i > 0
-          write_val results.read, wr
-        end
-        wr << '\n'
-      end
-      results.close
-      wr << "EOD" << eod << "\n"
-
-      wr << @query.plot
-      wr.close
-
-      err = outch.receive
-      raise err if err
-      err = errch.receive
-      raise err if err != ""
-      status = proc.wait
-      raise "gnuplot exited with error: #{status}" if (!err || err == "") && !status.success?
-    rescue ex : PQ::PQError
-      HTML.sql_error io, ex
-    rescue ex
-      io << "<pre>" << HTML.esc(ex.message.as(String)) << "</pre>"
-    ensure
-      results.close if results
-      if proc && !status
-        proc.terminate graceful: false
-        proc.wait
-      end
-    end
-
     def to_s(io)
       path = @ctx.config.gnuplot_path
       unless path
@@ -836,15 +811,48 @@ module HTML
         return
       end
       io << %{\
-        <fieldset>\
-          <textarea rows="10" name="plot">} << HTML.esc(@query.plot) << %{</textarea>\
-          <br>
-          width: <input type="text" name="gw" value="} << @query.gw << %{"> \
-          height: <input type="text" name="gh" value="} << @query.gh << %{"> \
+        <fieldset class="graph-form">\
+          <div>\
+          <a href="/about-graph" target="_blank">Help</a><br>\
+          <br>\
+          <label>Width<br>\
+          <input type="text" name="gw" value="} << @query.gw << %{">\
+          </label>\
+          <label>Height<br>\
+          <input type="text" name="gh" value="} << @query.gh << %{">\
+          </label>\
           <button type="submit" name="tab" value="g">Update</button>\
+          </div>\
+          <textarea placeholder="Gnuplot script goes here" rows="10" name="plot">} << HTML.esc(@query.plot) << %{</textarea>\
         </fieldset>\
       } unless @query.id
-      do_plot path, io
+      HTML.gnuplot(path, io) do |wr|
+        begin
+          results = @query.execute @ctx
+          wr << "set term svg size " << @query.gw << "," << @query.gh << "\n"
+          wr << "set datafile columnheaders\n"
+          eod = Random::Secure.hex
+          wr << "$data << EOD" << eod << "\n"
+          results.columns.each_with_index do |c, i|
+            wr << ' ' if i > 0
+            write_val c.name, wr
+          end
+          wr << '\n'
+          while results.row < @ctx.config.max_plot_rows && results.next
+            results.columns.size.times do |i|
+              wr << ' ' if i > 0
+              write_val results.read, wr
+            end
+            wr << '\n'
+          end
+          wr << "EOD" << eod << "\n"
+          wr << @query.plot
+        rescue ex : PQ::PQError
+          return HTML.sql_error io, ex
+        ensure
+          results.close if results
+        end
+      end
     end
   end
 
@@ -1131,6 +1139,94 @@ module HTML
     end
   end
 
+  class AboutGraphPage
+    def initialize(@ctx : Context); end
+    def html_class; "about-graph" end
+    def title; "Graphing help" end
+    def to_s(io)
+      path = @ctx.config.gnuplot_path
+      unless path
+        io << "<p><em>No gnuplot_path configured, graph functionality disabled.</em></p>"
+        return
+      end
+      io << <<-HTML
+      <h2>Graphing help</h2>
+      <h3>Quick summary</h3>
+      <p>
+       The graphing feature is based on <a href="http://www.gnuplot.info/">gnuplot</a>.
+      </p>
+      <p>
+       You can enter gnuplot commands in the textarea, output from
+       <code>plot</code> commands is automatically rendered to SVG and embedded
+       onto the page.  Errors messages and other output (such as from the
+       <code>stats</code> or <code>print</code> commands) are also rendered on
+       the page.
+      </p>
+      <p>
+       Data from your SQL query is available through a <a
+       href="http://gnuplot.info/docs_6.0/loc3482.html">datablock</a> named
+       <code>$data</code>. Column headers are included, data is truncated
+       to the first 
+      HTML
+      @ctx.config.max_plot_rows.format io
+      io << <<-HTML
+       rows.
+      </p>
+      <p>
+       Gnuplot commands normally allow arbitrary filesystem access and shell
+       execution, but these features are not available through this web
+       interface and attempting to use them will result in an error.
+      </p>
+      <h3>Tips &amp; tricks</h3>
+      <p>
+       Gnuplot is a very flexible piece of software and it may take some time
+       getting used to its commands. The <a
+       href="https://gnuplot.sourceforge.net/demo_svg_6.0/">online demos</a>
+       and <a href="http://gnuplot.info/docs_6.0/Overview.html">reference
+       documentation</a> are valuable resources.
+      </p>
+      <p>
+       If your query outputs two numeric columns, the easiest way to get
+       started is with the following command:
+      </p>
+      <pre>
+       plot $data
+      </pre>
+      <p>
+       From there on its a mattter of trying out different plot styles,
+       configuring the axes and adjusting everything else suit your needs. The
+       online demos have plenty of recipes.
+      </p>
+      <p>
+       For a visual reference to the various line types, dash types and
+       patterns, the output of the <code>test</code> command is useful:
+       <br>
+      HTML
+      HTML.gnuplot(path, io) { |wr| wr << "set terminal svg size 800,500\ntest\n" }
+      io << <<-HTML
+      </p>
+      <h3>Dates &amp; times</h3>
+      <p>
+       When plotting the PostgreSQL <code>date</code> type, use the following
+       commands:
+      </p>
+      <pre>
+       set timefmt "%Y-%m-%d"
+       # Optional, but more useful than the default
+       set format x "%Y-%m-%d"
+      </pre>
+      <p>
+       Gnuplot can't handle the <code>timestamptz</code> format, but you can
+       cast values to <code>timestamp</code> instead and then parse with:
+      </p>
+      <pre>
+       set timefmt '"%Y-%m-%d %H:%M:%S"'
+      </pre>
+      <p>(Yes, that's double quotes inside singly quotes)</p>
+      HTML
+    end
+  end
+
   class SchemaPage
     def initialize(@ctx : Context); end
     def html_class; "schema" end
@@ -1255,7 +1351,7 @@ module HTML
   end
 
   class Render
-    def initialize(@ctx : Context, @page : (AboutPage | BrowsePage | QueryPage | SchemaPage)); end
+    def initialize(@ctx : Context, @page : (AboutPage | AboutGraphPage | BrowsePage | QueryPage | SchemaPage)); end
 
     def header(io)
       io << %{\
@@ -1507,6 +1603,9 @@ class Context
 
     when "/about"
       HTML::Render.new(self, HTML::AboutPage.new self).write @res
+
+    when "/about-graph"
+      HTML::Render.new(self, HTML::AboutGraphPage.new self).write @res
 
     when "/schema"
       HTML::Render.new(self, HTML::SchemaPage.new self).write @res

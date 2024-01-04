@@ -87,6 +87,19 @@ button, input[type=text], textarea, select {
     padding: 2px 5px;
 }
 #save, #title { width: 400px }
+
+.graph-form {
+    display: flex;
+    align-items: flex-end;
+}
+.graph-form > div {
+    flex: 0;
+    padding: 0 5px 0 10px;
+}
+.graph-form input, .graph-form button {
+    width: 70px;
+}
+
 table, pre, fieldset.tableopts, p {
     margin: 5px 0 10px 10px;
 }
@@ -94,7 +107,7 @@ ul, ol {
     margin: 5px 0 10px 30px;
 }
 
-.about {
+.about, .about-graph {
     max-width: 800px;
 }
 table {
