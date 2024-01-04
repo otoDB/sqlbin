@@ -736,7 +736,7 @@ module HTML
     def write_val(val, io)
       if val == nil
         io << %{""}
-      elsif val && val.index /[\b\v\f\r\n\t "]/
+      elsif val && val.index /[\b\v\f\r\n\t "#]/
         io << '"'
         val.each_byte do |b|
           case b
@@ -773,7 +773,7 @@ module HTML
         wr << ' ' if i > 0
         write_val c.name, wr
       end
-      io << '\n'
+      wr << '\n'
       while results.row < @ctx.config.max_plot_rows && results.next
         results.columns.size.times do |i|
           wr << ' ' if i > 0
@@ -790,12 +790,17 @@ module HTML
       outch.receive
       err = errch.receive
       raise err if err != ""
+      status = proc.wait
+      raise "gnuplot exited with error: #{status}" if (!err || err == "") && !status.success?
+    rescue ex : PQ::PQError
+      HTML.sql_error io, ex
+    rescue ex
+      io << "<pre>" << HTML.esc(ex.message.as(String)) << "</pre>"
     ensure
       results.close if results
-      if proc
+      if proc && !status
         proc.terminate graceful: false
-        status = proc.wait
-        raise "gnuplot exited with error: #{status}" if (!err || err == "") && !status.success?
+        proc.wait
       end
     end
 
@@ -814,13 +819,7 @@ module HTML
           <button type="submit" name="tab" value="g">Update</button>\
         </fieldset>\
       } unless @query.id
-      begin
-        do_plot path, io
-      rescue ex : PQ::PQError
-        HTML.sql_error io, ex
-      rescue ex
-        io << "<pre>" << HTML.esc(ex.message.as(String)) << "</pre>"
-      end
+      do_plot path, io
     end
   end
 
