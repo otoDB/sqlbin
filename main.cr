@@ -463,9 +463,21 @@ class Query
       conn.send_sync_message
       conn.expect_frame PQ::Frame::ParseComplete
       conn.expect_frame PQ::Frame::BindComplete
-      frame = conn.expect_frame PQ::Frame::RowDescription
-      @cache.write_bytes frame.fields.size, ENDIAN
-      frame.fields.map do |c|
+      frame = conn.read
+      case frame
+      when PQ::Frame::RowDescription
+        fields = frame.fields
+      when PQ::Frame::NoData
+        conn.expect_frame PQ::Frame::EmptyQueryResponse
+        conn.expect_frame PQ::Frame::ReadyForQuery
+        raise PQ::PQError.new [
+          PQ::Frame::ErrorResponse::Field.new :message, "Empty query", 77
+        ]
+      else
+        raise "expected RowDescription or NoData, got #{frame}"
+      end
+      @cache.write_bytes fields.size, ENDIAN
+      fields.map do |c|
         @cache.write_bytes c.type_oid, ENDIAN
         @cache.write_bytes c.name.size, ENDIAN
         @cache.write c.name.to_slice
@@ -748,7 +760,7 @@ module HTML
       num = results.row
       io << "\n</tbody></table><p>"
       io << "Limited to " if results.next
-      io << num << " results"
+      io << num << " result" << (num == 1 ? "" : 's')
       if results.cached?
         io << " (cached)"
       else
