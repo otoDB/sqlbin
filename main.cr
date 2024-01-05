@@ -35,8 +35,8 @@ end
 
 class Conf
   getter db : String, storage : String, bind, gnuplot_path : String?
-  getter id_anon, name_anon
-  getter id_header : String?, name_header : String?
+  getter id_anon, name_anon, role_anon
+  getter id_header : String?, name_header : String?, role_header : String?
   getter min_query_time : Float32, check_interval : UInt32, max_age : UInt32
   getter max_table_rows : UInt32, max_plot_rows : UInt32, max_export_rows : UInt32, queries_per_page : UInt32, about : String?
 
@@ -51,8 +51,10 @@ class Conf
     user = conf["user"]? || {} of String => String
     @id_anon = user["id_anon"]? || "anonymous"
     @name_anon = user["name_anon"]? || "Anonymous"
+    @role_anon = user["role_anon"]? || "editor"
     @id_header = user["id_header"]?
     @name_header = user["name_header"]?
+    @role_header = user["role_header"]?
 
     cache = conf["cache"]? || {} of String => String
     @min_query_time = (cache["min_query_time"]? || "0.05").to_f32? || raise "Invalid value for cache.min_query_time"
@@ -144,7 +146,7 @@ class Storage
     @db.scalar("SELECT name FROM users WHERE id = ?", id).as(String)
   end
 
-  def save_query(query, user_id, user_name)
+  def save_query(query, user_id, user_name, is_admin)
     @db.exec "INSERT INTO users (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", user_id, user_name
     id = query.save.try(&.to_i64) || Random::Secure.rand(Int64)
     params = query.stored_params
@@ -162,7 +164,7 @@ class Storage
         sql = ?5, \
         graph = ?6, \
         params = ?8
-      WHERE user = ?3
+      #{ is_admin ? "" : "WHERE user = ?3" }
       RETURNING id\
     }, id, query.vis.value, user_id, query.title, query.input, params["plot"]? ? 1 : 0, copy == id ? nil : copy, params.to_s).as(Int64)
   end
@@ -438,7 +440,7 @@ class Query
   end
 
   def save(ctx)
-    Id.new ctx.storage.save_query self, ctx.user_id, ctx.user_name
+    Id.new ctx.storage.save_query self, ctx.user_id, ctx.user_name, ctx.admin?
   end
 
   class Results
@@ -921,7 +923,7 @@ module HTML
     end
     def to_s(io)
       io << %{<fieldset class="form">}
-      has_q = false
+      has_q, has_save = false, false
       @ctx.storage.queries(user: @ctx.user_id, order: "q.updated DESC") do |q|
         unless has_q
           io << %{\
@@ -933,10 +935,19 @@ module HTML
           has_q = true
         end
         io << %{<option value="} << Query::Id.new(q[:id]) << %{"}
-        io << " selected" if Query::Id.new(q[:id]) == @query.save
+        if Query::Id.new(q[:id]) == @query.save
+          io << " selected"
+          has_save = true
+        end
         io << ">" << HTML.esc(q[:title]) << "</option>"
       end
-      io << "</optgroup></select></fieldset>" if has_q
+      if has_q
+        io << "</optgroup>"
+        if @ctx.admin? && !has_save && @query.save
+          io << %{<option value="} << @query.save.not_nil! << %{" selected>Overwrite query id } << @query.save.not_nil! << %{</option>}
+        end
+        io << "</select></fieldset>"
+      end
       io << %{\
         <fieldset>\
           <label for="title">Title</label>\
@@ -961,7 +972,7 @@ module HTML
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 'd'; end
     def to_s(io)
-      return if @query.user_id != @ctx.user_id
+      return unless @query.user_id == @ctx.user_id || @ctx.admin?
       io << %{\
         <h2>Delete query</h2>\
         <form method="POST" action="/delete">\
@@ -975,7 +986,7 @@ module HTML
   struct QueryPage
     def initialize(@ctx : Context, @query : Query); end
     def html_class; "query" end
-    def title; @query.id ? @query.title : @query.copy ? "Copy query" : "New query" end
+    def title; @query.id ? @query.title : @query.save ? "Edit query" : @query.copy ? "Copy query" : "New query" end
     def to_s(io)
       tabs = @query.id ?
         [QueryTable, QueryGraph, QuerySQL, QueryExplain, QueryExport, QueryDelete] :
@@ -1002,7 +1013,7 @@ module HTML
             class="tab} << (t == tab ? " sel" : "") << %{">} << t.label << %{</a>}
         end
         io << "<div>"
-        if @ctx.user_id == @query.user_id
+        if @ctx.user_id == @query.user_id || @ctx.admin?
           io << %{<form action="/} << @query.id << %{/d"><button type="submit">Delete</button></form>}
         end
         io << %{<form action="/">\
@@ -1012,7 +1023,7 @@ module HTML
           io << %{<input type="hidden" name="} << k << %{" value="} << HTML.esc(v) << %{">}
         end
         io << %{<button type="submit" name="copy" value="} << @query.id << %{">Copy</button>}
-        io << %{<button type="submit" name="save" value="} << @query.id << %{">Edit</button>} if @ctx.user_id == @query.user_id
+        io << %{<button type="submit" name="save" value="} << @query.id << %{">Edit</button>} if @ctx.user_id == @query.user_id || @ctx.admin?
         io << "</form></div></nav>"
       else
         io << %{\
@@ -1064,7 +1075,7 @@ module HTML
       end
       args = {
         user: @user_id,
-        visibility: own ? (@ctx.query_params["v"]?||"").to_i?.try {|v| v.clamp(0,2)} : 2,
+        visibility: own || @ctx.admin? ? (@ctx.query_params["v"]? || (own ? "" : "2")).to_i?.try(&.clamp 0, 2) : 2,
         graph: @ctx.query_params["g"]?.try {|v| v == "" ? nil : v != "0"},
         search: !search || search == "" ? nil : %{(?i:#{search})},
       }
@@ -1093,10 +1104,10 @@ module HTML
             <option value="0"} << (@ctx.query_params["g"]? == "0" ? " selected" : "") << %{>No graph</option>\
             <option value="1"} << (@ctx.query_params["g"]? == "1" ? " selected" : "") << %{>Has graph</option>\
           </select>}
-      if own
+      if own || @ctx.admin?
         io << %{
           <select name="v">\
-            <option value="">Any visibility</option>\
+            <option value="a">Any visibility</option>\
             <option value="0"} << (args[:visibility] == 0 ? " selected" : "") << %{>Private</option>\
             <option value="1"} << (args[:visibility] == 1 ? " selected" : "") << %{>Unlisted</option>\
             <option value="2"} << (args[:visibility] == 2 ? " selected" : "") << %{>Public</option>\
@@ -1115,12 +1126,13 @@ module HTML
         io << "<p>No queries found.</p>"
         return
       end
+      show_vis = own || (@ctx.admin? && args[:visibility] != 2)
       io << %{\
         <table class="stripe">\
           <thead><tr>\
             <th>Created</th>\
             <th>Updated</th>}
-      io << "<th>Visibility</th>" if own
+      io << "<th>Visibility</th>" if show_vis
       io << "<th>User</th>" if !@user_id
       io << "<th></th>\
             <th>Title</th>\
@@ -1135,7 +1147,7 @@ module HTML
         io << "\n<tr>\
           <td>" << Time.unix(row[:created]).to_s("%F") << "</td>\
           <td>" << Time.unix(row[:updated]).to_s("%F") << "</td>"
-        io << "<td>" << Query::Visibility.new(row[:visibility]) << "</td>" if own
+        io << "<td>" << Query::Visibility.new(row[:visibility]) << "</td>" if show_vis
         io << %{<td><a href="/~} << row[:user_id] << %{">} << row[:user_name] << %{</a></td>} if !@user_id
         if row[:graph] != 0
           io << %{<td class="icons"><a title="Graph" href="/} << Query::Id.new(row[:id]) << %{/g">\
@@ -1428,7 +1440,20 @@ end
 
 class Context
   getter config, db, storage, req, res
-  getter user_id : String, user_name : String
+  getter user_id : String, user_name : String, user_role : Role
+
+  enum Role
+    Editor
+    Admin
+
+    def self.new(s)
+      case s
+      when "editor" then Editor
+      when "admin" then Admin
+      else raise "Invalid role: '#{s}'"
+      end
+    end
+  end
 
   def initialize(
       @config : Conf,
@@ -1438,11 +1463,16 @@ class Context
       @res : HTTP::Server::Response)
     @user_id   = config.id_header  .try {|h| @req.headers[h]? || config.id_anon  } || config.id_anon
     @user_name = config.name_header.try {|h| @req.headers[h]? || config.name_anon} || config.name_anon
+    @user_role = Role.new config.role_header.try {|h| @req.headers[h]? || config.role_anon} || config.role_anon
     storage.update_user user_id, user_name
   end
 
   def query_params
     req.query_params
+  end
+
+  def admin?
+    user_role == Role::Admin
   end
 
   # Normally I truncate hashes because their default security level is overkill.
@@ -1460,15 +1490,15 @@ class Context
   end
 
   def forbidden(message)
-    @res.status = HTTP::Status::FORBIDDEN
-    @res.content_type = "text/plain"
-    @res << message
+    res.status = HTTP::Status::FORBIDDEN
+    res.content_type = "text/plain"
+    res << message
   end
 
   def not_found
-    @res.status = HTTP::Status::NOT_FOUND
-    @res.content_type = "text/plain"
-    @res << "404 Page Not Found"
+    res.status = HTTP::Status::NOT_FOUND
+    res.content_type = "text/plain"
+    res << "404 Page Not Found"
   end
 
   # Dumb IO::Buffered wrapper around another IO.
@@ -1484,10 +1514,10 @@ class Context
 
   def compress_out
     if req.headers["Accept-Encoding"]?.try {|v| v =~ /gzip/}
-      @res.headers["Content-Encoding"] = "gzip"
+      res.headers["Content-Encoding"] = "gzip"
       Output.new Compress::Gzip::Writer.new res, 3
     else
-      Output.new @res
+      Output.new res
     end
   end
 
@@ -1605,8 +1635,8 @@ class Context
     when "/"
       query = Query.new req.form_params
       id = query.save self
-      @res.status = HTTP::Status::SEE_OTHER
-      @res.headers["Location"] = "/#{id}"
+      res.status = HTTP::Status::SEE_OTHER
+      res.headers["Location"] = "/#{id}"
 
     when "/delete"
       begin
@@ -1614,10 +1644,10 @@ class Context
       rescue ex
         return not_found
       end
-      if query.user_id == user_id
+      if query.user_id == user_id || admin?
         storage.delete_query query.id.not_nil!.to_i64
-        @res.status = HTTP::Status::SEE_OTHER
-        @res.headers["Location"] = "/~#{query.user_id}"
+        res.status = HTTP::Status::SEE_OTHER
+        res.headers["Location"] = "/~#{query.user_id}"
       else
         forbidden "This is not your query"
       end
@@ -1631,20 +1661,20 @@ class Context
       if query_params["export"]?
         export query, query_params["export"]
       else
-        HTML::Render.new(self, HTML::QueryPage.new self, query).write @res
+        HTML::Render.new(self, HTML::QueryPage.new self, query).write res
       end
 
     when "/browse"
-      HTML::Render.new(self, HTML::BrowsePage.new self).write @res
+      HTML::Render.new(self, HTML::BrowsePage.new self).write res
 
     when "/about"
-      HTML::Render.new(self, HTML::AboutPage.new self).write @res
+      HTML::Render.new(self, HTML::AboutPage.new self).write res
 
     when "/about-graph"
-      HTML::Render.new(self, HTML::AboutGraphPage.new self).write @res
+      HTML::Render.new(self, HTML::AboutGraphPage.new self).write res
 
     when "/schema"
-      HTML::Render.new(self, HTML::SchemaPage.new self).write @res
+      HTML::Render.new(self, HTML::SchemaPage.new self).write res
 
     when /^\/([0-9a-f]{16})(?:\/([qtegxd])|\.(tsv|csv|json))?$/
       begin
@@ -1652,13 +1682,13 @@ class Context
       rescue ex
         return not_found
       end
-      if query.vis == Query::Visibility::Private && query.user_id != user_id
+      if query.vis == Query::Visibility::Private && query.user_id != user_id && !admin?
         forbidden "This query is marked as private"
       elsif $3?
         export query, $3
       else
         req.query_params["tab"] = $2 if $2?
-        HTML::Render.new(self, HTML::QueryPage.new self, query).write @res
+        HTML::Render.new(self, HTML::QueryPage.new self, query).write res
       end
 
     when /^\/~([^\/]+)$/

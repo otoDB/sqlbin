@@ -67,12 +67,29 @@ name\_anon
 :   Display name to use when `name_header` is not set or the header is not
     present in the request.
 
+role\_anon
+:   User role to assume when `role_header` is not set or the header is not
+    present in the request. Only two roles are currently supported:
+
+    editor
+    :   Regular user, can run queries and manage their own saved queries.
+
+    admin
+    :   Administrator, can view private/unlisted queries and delete/edit
+        queries of other users.
+
+    Any other value results in an internal server error.
+
 id\_header
 :   Name of the HTTP request header to get the user id from, case-insensitive.
 
 name\_header
 :   Name of the HTTP request header to get the display name from,
     case-insensitive.
+
+role\_header
+:   Name of the HTTP request header to get the user's role from,
+    case-insensitive. See `role_anon` for supported values of this header.
 
 ## `[cache]`
 
