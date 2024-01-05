@@ -146,8 +146,9 @@ class Storage
 
   def save_query(query, user_id, user_name)
     @db.exec "INSERT INTO users (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", user_id, user_name
-    id = query.save || Random::Secure.rand(Int64)
+    id = query.save.try(&.to_i64) || Random::Secure.rand(Int64)
     params = query.stored_params
+    copy = query.copy.try &.to_i64
     # XXX: While the WHERE clause below will prevent users from overwriting
     # each other's queries, this code still allows someone to save a query
     # with a chosen, non-random, ID. Not really a problem, I guess?
@@ -163,7 +164,7 @@ class Storage
         params = ?8
       WHERE user = ?3
       RETURNING id\
-    }, id, query.vis.value, user_id, query.title, query.input, params["plot"]? ? 1 : 0, query.copy == id ? nil : query.copy, params.to_s).as(Int64)
+    }, id, query.vis.value, user_id, query.title, query.input, params["plot"]? ? 1 : 0, copy == id ? nil : copy, params.to_s).as(Int64)
   end
 
   def load_query(id)
@@ -345,7 +346,7 @@ storage = Storage.new config.storage
 
 
 class Query
-  getter input, title, vis, save : Int64?
+  getter input, title, vis, save : Id?
   getter plot, gw, gh
 
   @plot : String = ""
@@ -353,12 +354,12 @@ class Query
   @gh : Int32 = 600
 
   # string when viewing, nil when editing
-  getter id : String?, created : Time?, updated : Time?
+  getter id : Id?, created : Time?, updated : Time?
   getter user_id : String?, user_name : String?
 
   # 'copy' can be set from a param, used when saving.
   # The other fields are only set when viewing.
-  getter copy : Int64?, copy_vis : Visibility?, copy_title : String?, copy_user_id : String?, copy_user_name : String?
+  getter copy : Id?, copy_vis : Visibility?, copy_title : String?, copy_user_id : String?, copy_user_name : String?
 
   @@type_oids = Hash(Int32, String).new
 
@@ -368,29 +369,27 @@ class Query
     Public
   end
 
-  def self.id_to_i(id : String) Int64
-    id.to_u64(16).to_i64!
-  end
-
-  def self.id_to_i?(id : String) Int64?
-    id =~ /^[0-9a-f]{16}$/ ? Query.id_to_i id : nil
-  end
-
-  def self.id_to_s(id : Int64) String
-    sprintf "%016x", id.to_u64!
+  struct Id
+    def initialize(@id : Int64); end
+    def initialize(s : String); @id = s.to_u64(16).to_i64!; end
+    def self.from_s?(s : String?); s =~ /^[0-9a-f]{16}$/ ? new s : nil; end
+    def to_s(io); io.printf "%016x", @id.to_u64!; end
+    def to_s; String.build {|b| to_s b}; end
+    def to_i64; @id; end
   end
 
   def initialize(params : URI::Params)
     @input = params["sql"]? || ""
     @title = params["title"]? || ""
     @vis = (params["vis"]? || "").to_i?.try {|v| v >= 0 && v <= 2 ? Visibility.new v : Visibility::Public} || Visibility::Public
-    @save = params["save"]?.try {|v| Query.id_to_i? v}
-    @copy = params["copy"]?.try {|v| Query.id_to_i? v}
+    @save = params["save"]?.try {|v| Id.from_s? v}
+    @copy = params["copy"]?.try {|v| Id.from_s? v}
     load_params params
   end
 
   def initialize(storage : Storage, id : String)
-    q = storage.load_query Query.id_to_i id
+    id = Id.new id
+    q = storage.load_query id.to_i64
     @id = id
     @title = q[:title]
     @input = q[:sql]
@@ -399,7 +398,7 @@ class Query
     @user_name = q[:user_name]
     @created = Time.unix q[:created]
     @updated = Time.unix q[:updated]
-    @copy = q[:copy]
+    @copy = q[:copy].try {|v| Id.new v}
     @copy_vis = q[:copy_visibility].try {|v| Visibility.new v}
     @copy_title = q[:copy_title]
     @copy_user_id = q[:copy_user_id]
@@ -434,12 +433,12 @@ class Query
     p = stored_params
     p["vis"] = vis.value.to_s if vis != Visibility::Public
     p["title"] = title if title != ""
-    save.try {|s| p["save"] = Query.id_to_s s}
+    save.try {|s| p["save"] = s.to_s}
     p
   end
 
   def save(ctx)
-    Query.id_to_s ctx.storage.save_query self, ctx.user_id, ctx.user_name
+    Id.new ctx.storage.save_query self, ctx.user_id, ctx.user_name
   end
 
   class Results
@@ -933,8 +932,8 @@ module HTML
                 <optgroup label="Overwrite existing query">}
           has_q = true
         end
-        io << %{<option value="} << Query.id_to_s(q[:id]) << %{"}
-        io << " selected" if q[:id] == @query.save
+        io << %{<option value="} << Query::Id.new(q[:id]) << %{"}
+        io << " selected" if Query::Id.new(q[:id]) == @query.save
         io << ">" << HTML.esc(q[:title]) << "</option>"
       end
       io << "</optgroup></select></fieldset>" if has_q
@@ -992,7 +991,7 @@ module HTML
             on } << @query.created.not_nil!.to_s("%F")
         io << ", last modified " << @query.updated.not_nil!.to_s("%F") if @query.created.not_nil!.date != @query.updated.not_nil!.date
         if @query.copy && (@query.copy_user_id == @ctx.user_id || @query.copy_vis == Query::Visibility::Public)
-          io << %{<br>based on <a href="/} << Query.id_to_s(@query.copy.not_nil!) << %{">} << HTML.esc(@query.copy_title.not_nil!) << %{</a>}
+          io << %{<br>based on <a href="/} << @query.copy.not_nil! << %{">} << HTML.esc(@query.copy_title.not_nil!) << %{</a>}
           io << %{ by <a href="/~} << HTML.esc(@query.copy_user_id.not_nil!) << %{">} << HTML.esc(@query.copy_user_name.not_nil!) << %{</a>} if @query.copy_user_id != @query.user_id
         end
         io << "</p><nav>"
@@ -1041,7 +1040,7 @@ module HTML
       else
         io << tab_obj
       end
-      io << %{<input type="hidden" name="copy" value="} << Query.id_to_s(@query.copy.not_nil!) << %{">} if @query.copy
+      io << %{<input type="hidden" name="copy" value="} << @query.copy.not_nil! << %{">} if @query.copy
       io << "</form>" if qid == nil
     end
   end
@@ -1139,14 +1138,14 @@ module HTML
         io << "<td>" << Query::Visibility.new(row[:visibility]) << "</td>" if own
         io << %{<td><a href="/~} << row[:user_id] << %{">} << row[:user_name] << %{</a></td>} if !@user_id
         if row[:graph] != 0
-          io << %{<td class="icons"><a title="Graph" href="/} << Query.id_to_s(row[:id]) << %{/g">\
+          io << %{<td class="icons"><a title="Graph" href="/} << Query::Id.new(row[:id]) << %{/g">\
               <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>\
             </a></td>}
         else
           io << "<td></td>"
         end
         io << %{\
-          <td><a href="/} << Query.id_to_s(row[:id]) << %{">} << HTML.esc(row[:title]) << "</a></td>\
+          <td><a href="/} << Query::Id.new(row[:id]) << %{">} << HTML.esc(row[:title]) << "</a></td>\
           </tr>"
       end
       io << "\
@@ -1616,7 +1615,7 @@ class Context
         return not_found
       end
       if query.user_id == user_id
-        storage.delete_query Query.id_to_i query.id.not_nil!
+        storage.delete_query query.id.not_nil!.to_i64
         @res.status = HTTP::Status::SEE_OTHER
         @res.headers["Location"] = "/~#{query.user_id}"
       else
