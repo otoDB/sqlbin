@@ -129,6 +129,10 @@ class Storage
       @db.exec "ALTER TABLE queries ADD COLUMN graph int NOT NULL DEFAULT 0"
       ver += 1
     end
+    if ver == 3
+      @db.exec "ALTER TABLE queries ADD COLUMN copy int"
+      ver += 1
+    end
     @db.exec "PRAGMA user_version = #{ver}"
   end
 
@@ -148,27 +152,33 @@ class Storage
     # each other's queries, this code still allows someone to save a query
     # with a chosen, non-random, ID. Not really a problem, I guess?
     @db.scalar(%{\
-      INSERT INTO queries (id, visibility, user, title,                                     sql, graph, params) \
-                   VALUES (?1, ?2,         ?3,   coalesce(nullif(?4, ''), 'Unnamed query'), ?5,  ?6,    ?7) \
+      INSERT INTO queries (id, visibility, user, title,                                     sql, graph, copy, params) \
+                   VALUES (?1, ?2,         ?3,   coalesce(nullif(?4, ''), 'Unnamed query'), ?5,  ?6,    ?7,   ?8) \
       ON CONFLICT (id) DO UPDATE SET \
         updated = unixepoch('now'), \
         visibility = ?2, \
         title = coalesce(nullif(?4, ''), title), \
         sql = ?5, \
         graph = ?6, \
-        params = ?7
+        params = ?8
       WHERE user = ?3
       RETURNING id\
-    }, id, query.vis.value, user_id, query.title, query.input, params["plot"]? ? 1 : 0, params.to_s).as(Int64)
+    }, id, query.vis.value, user_id, query.title, query.input, params["plot"]? ? 1 : 0, query.copy == id ? nil : query.copy, params.to_s).as(Int64)
   end
 
   def load_query(id)
     @db.query_one %{\
       SELECT q.title, q.sql, q.params, q.visibility, q.user, q.created, q.updated, u.name \
+           , q.copy, cq.visibility, cq.title, cq.user, cu.name \
         FROM queries q \
         JOIN users u ON u.id = q.user \
+        LEFT JOIN queries cq ON cq.id = q.copy \
+        LEFT JOIN users cu ON cu.id = cq.user \
        WHERE q.id = ?}, id,
-      as: {title: String, sql: String, params: String, visibility: Int32, user_id: String, created: Int64, updated: Int64, user_name: String}
+      as: {
+        title: String, sql: String, params: String, visibility: Int32, user_id: String, created: Int64, updated: Int64, user_name: String,
+        copy: Int64?, copy_visibility: Int32?, copy_title: String?, copy_user_id: String?, copy_user_name: String?
+      }
   end
 
   def delete_query(id)
@@ -346,6 +356,10 @@ class Query
   getter id : String?, created : Time?, updated : Time?
   getter user_id : String?, user_name : String?
 
+  # 'copy' can be set from a param, used when saving.
+  # The other fields are only set when viewing.
+  getter copy : Int64?, copy_vis : Visibility?, copy_title : String?, copy_user_id : String?, copy_user_name : String?
+
   @@type_oids = Hash(Int32, String).new
 
   enum Visibility
@@ -371,13 +385,13 @@ class Query
     @title = params["title"]? || ""
     @vis = (params["vis"]? || "").to_i?.try {|v| v >= 0 && v <= 2 ? Visibility.new v : Visibility::Public} || Visibility::Public
     @save = params["save"]?.try {|v| Query.id_to_i? v}
+    @copy = params["copy"]?.try {|v| Query.id_to_i? v}
     load_params params
   end
 
   def initialize(storage : Storage, id : String)
     q = storage.load_query Query.id_to_i id
     @id = id
-    @save = Query.id_to_i id
     @title = q[:title]
     @input = q[:sql]
     @vis = Visibility.new q[:visibility]
@@ -385,6 +399,11 @@ class Query
     @user_name = q[:user_name]
     @created = Time.unix q[:created]
     @updated = Time.unix q[:updated]
+    @copy = q[:copy]
+    @copy_vis = q[:copy_visibility].try {|v| Visibility.new v}
+    @copy_title = q[:copy_title]
+    @copy_user_id = q[:copy_user_id]
+    @copy_user_name = q[:copy_user_name]
     load_params URI::Params.parse(q[:params])
   end
 
@@ -915,7 +934,7 @@ module HTML
           has_q = true
         end
         io << %{<option value="} << Query.id_to_s(q[:id]) << %{"}
-        io << " selected" if @query.save ? q[:id] == @query.save : q[:title] == @ctx.query_params["title"]?
+        io << " selected" if q[:id] == @query.save
         io << ">" << HTML.esc(q[:title]) << "</option>"
       end
       io << "</optgroup></select></fieldset>" if has_q
@@ -957,7 +976,7 @@ module HTML
   struct QueryPage
     def initialize(@ctx : Context, @query : Query); end
     def html_class; "query" end
-    def title; @query.id ? @query.title : "New query" end
+    def title; @query.id ? @query.title : @query.copy ? "Copy query" : "New query" end
     def to_s(io)
       tabs = @query.id ?
         [QueryTable, QueryGraph, QuerySQL, QueryExplain, QueryExport, QueryDelete] :
@@ -971,7 +990,11 @@ module HTML
           <h2>} << HTML.esc(@query.title) << %{</h2>\
           <p class="sub">by <a href="/~} << HTML.esc(@query.user_id||"") << %{">} << HTML.esc(@query.user_name||"") << %{</a> \
             on } << @query.created.not_nil!.to_s("%F")
-        io << " last modified " << @query.updated.not_nil!.to_s("%F") if @query.created.not_nil!.date != @query.updated.not_nil!.date
+        io << ", last modified " << @query.updated.not_nil!.to_s("%F") if @query.created.not_nil!.date != @query.updated.not_nil!.date
+        if @query.copy && (@query.copy_user_id == @ctx.user_id || @query.copy_vis == Query::Visibility::Public)
+          io << %{<br>based on <a href="/} << Query.id_to_s(@query.copy.not_nil!) << %{">} << HTML.esc(@query.copy_title.not_nil!) << %{</a>}
+          io << %{ by <a href="/~} << HTML.esc(@query.copy_user_id.not_nil!) << %{">} << HTML.esc(@query.copy_user_name.not_nil!) << %{</a>} if @query.copy_user_id != @query.user_id
+        end
         io << "</p><nav>"
         tabs.each do |t|
           next if !t.responds_to? :label
@@ -989,7 +1012,8 @@ module HTML
         params.each do |k,v|
           io << %{<input type="hidden" name="} << k << %{" value="} << HTML.esc(v) << %{">}
         end
-        io << %{<button type="submit">} << (@ctx.user_id == @query.user_id ? "Edit" : "Copy and edit") << "</button>"
+        io << %{<button type="submit" name="copy" value="} << @query.id << %{">Copy</button>}
+        io << %{<button type="submit" name="save" value="} << @query.id << %{">Edit</button>} if @ctx.user_id == @query.user_id
         io << "</form></div></nav>"
       else
         io << %{\
@@ -1017,6 +1041,7 @@ module HTML
       else
         io << tab_obj
       end
+      io << %{<input type="hidden" name="copy" value="} << Query.id_to_s(@query.copy.not_nil!) << %{">} if @query.copy
       io << "</form>" if qid == nil
     end
   end
