@@ -14,6 +14,7 @@ require "digest/sha256"
 
 CSS_BODY = {{ `gzip -nc style.css`.stringify }}
 CSS_PATH = {{ "/" + `sha1sum style.css | head -c 16`.stringify + ".css" }}
+FAVICON = {{ read_file "favicon.ico" }}
 
 
 config_path = "config.ini"
@@ -1753,6 +1754,13 @@ server = HTTP::Server.new do |context|
   if req.path == "/robots.txt"
     res.content_type = "text/plain"
     res << "User-agent: *\nDisallow: /\n"
+    next
+  end
+
+  if req.path == "/favicon.ico"
+    res.content_type = "image/vnd.microsoft.icon"
+    res.headers["Cache-Control"] = "max-age=31536000"
+    res << FAVICON
     next
   end
 
