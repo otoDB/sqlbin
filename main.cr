@@ -363,8 +363,6 @@ class Query
   # The other fields are only set when viewing.
   getter copy : Id?, copy_vis : Visibility?, copy_title : String?, copy_user_id : String?, copy_user_name : String?
 
-  @@type_oids = Hash(Int32, String).new
-
   enum Visibility
     Private
     Unlisted
@@ -649,14 +647,39 @@ class Query
     end
   end
 
-  def self.types
+  @@type_names = Hash(Int32, String).new
+  @@type_oids = TypeOids.new
+
+  # For fast OID lookup of specific types
+  class TypeOids
+    INTERESTING_TYPES = [
+      int2, int4, int8, oid,
+      numeric, float4, float8,
+      json, jsonb,
+      vndbid
+    ]
+    {% for t in INTERESTING_TYPES %}
+      # Type 1 is not assigned, so that seems like a faster choice than nil and
+      # a safer choice than 0.
+      property {{ t }} : Int32 = 1
+    {% end %}
+  end
+
+  def self.type(oid : Int32) String?
+    @@type_names[oid]?
+  end
+
+  def self.oids : TypeOids
     @@type_oids
   end
 
   def self.fetch_types(db)
     db.query_all("SELECT oid::int, typname FROM pg_catalog.pg_type") do |r|
       k, v = r.read Int32, String
-      @@type_oids[k] = v
+      @@type_names[k] = v
+      {% for t in TypeOids::INTERESTING_TYPES %}
+        @@type_oids.{{ t }} = k if v == {{ t.stringify }}
+      {% end %}
     end
   end
 end
@@ -743,21 +766,47 @@ module HTML
   end
 
   struct QueryTable
-    # Excluding floats, as their unpredictable precision often renders right-alignment useless.
-    NUMTYPES = { "int2" => true, "int4" => true, "int8" => true, "oid" => true, "numeric" => true }
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 't'; end
     def self.label; "Table"; end
+
+    def column_attr(c, io)
+      o = Query.oids
+      case c.oid
+      when o.int2, o.int4, o.int8, o.oid, o.numeric
+        # Excluding floats, as their unpredictable precision often renders right-alignment useless.
+        io << %{ class="int"}
+      end
+    end
+
+    def write_val(c, v, io)
+      io << "<td"
+      column_attr c, io
+      io << '>'
+
+      if !v
+        io << "<em>null</em>"
+      elsif c.oid == Query.oids.vndbid
+        io << %{<a href="https://vndb.org/} << HTML.esc(v) << %{">} << HTML.esc(v) << %{</a></td>}
+      elsif v =~ /^https?:\/\/[^\s]+$/
+        io << %{<a href="} << HTML.esc(v) << %{">} << HTML.esc(v) << %{</a>}
+      else
+        io << HTML.esc v, true
+      end
+
+      io << %{</td>}
+    end
+
     def to_s(io)
       return if @query.sql == ""
-      # TODO: Format URLs, summarize large or multiline columns?
       t1 = Time.monotonic
       results = @query.execute @ctx
 
       io << %{<table class="stripe results"><thead><tr>}
       results.columns.each do |c|
-        io << "<th" << (NUMTYPES[Query.types[c.oid]?||""]? ? %{ class="int"} : "") << ">"
-        io << HTML.esc(c.name) << "</th>"
+        io << "<th"
+        column_attr c, io
+        io << '>' << HTML.esc(c.name) << "</th>"
       end
       io << "</tr></thead><tbody>"
 
@@ -765,16 +814,7 @@ module HTML
         io << "\n<tr>"
         col = 0
         esc = false
-        results.columns.each do |c|
-          val = results.read
-          io << "<td" << (NUMTYPES[Query.types[c.oid]?||""]? ? %{ class="int"} : "") << ">"
-          if val
-            io << HTML.esc(val, true)
-          else
-            io << "<em>null</em>"
-          end
-          io << "</td>"
-        end
+        results.columns.each {|c| write_val c, results.read, io }
         io << "</tr>"
       end
       num = results.row
@@ -1586,6 +1626,7 @@ class Context
   def export_json(query)
     export_helper(query, "application/json", "json") do |io, results|
       io << "["
+      o = Query.oids
       while results.row < self.config.max_export_rows && results.next
         io << ',' if results.row > 1
         io << "\n{"
@@ -1599,10 +1640,10 @@ class Context
             next
           end
           # TODO: Arrays? Not super easy to implement, people can always convert to a json type instead.
-          case Query.types[c.oid]?
-          when "json", "jsonb", "int2", "int4", "int8", "oid"
+          case c.oid
+          when o.json, o.jsonb, o.int2, o.int4, o.int8, o.oid
             io << val
-          when "float4", "float8", "numeric"
+          when o.float4, o.float8, o.numeric
             # Postgres support these special values but JSON doesn't, format these as string instead.
             # I *think* all other values are already formatted correctly.
             case val
