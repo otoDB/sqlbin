@@ -3,6 +3,6 @@ Upstream-Name: sqlbin
 Upstream-Contact: Yoran Heling <projects@yorhel.nl>
 Source: https://code.blicky.net/yorhel/sqlbin
 
-Files: gnuplot/*.patch
+Files: favicon.ico gnuplot/*.patch
 Copyright: Yoran Heling <projects@yorhel.nl>
 License: AGPL-3.0-only

@@ -1141,14 +1141,14 @@ module HTML
             <option value="ta"} << (@ctx.query_params["s"]? == "ta" ? " selected" : "") << %{>Title</option>\
           </select>\
           <select name="g">\
-            <option value="">Any</option>\
+            <option value="">- graph -</option>\
             <option value="0"} << (@ctx.query_params["g"]? == "0" ? " selected" : "") << %{>No graph</option>\
             <option value="1"} << (@ctx.query_params["g"]? == "1" ? " selected" : "") << %{>Has graph</option>\
           </select>}
       if own || @ctx.admin?
         io << %{
           <select name="v">\
-            <option value="a">Any visibility</option>\
+            <option value="a">- visibility -</option>\
             <option value="0"} << (args[:visibility] == 0 ? " selected" : "") << %{>Private</option>\
             <option value="1"} << (args[:visibility] == 1 ? " selected" : "") << %{>Unlisted</option>\
             <option value="2"} << (args[:visibility] == 2 ? " selected" : "") << %{>Public</option>\
@@ -1247,8 +1247,8 @@ module HTML
       <p>
        You can enter gnuplot commands in the textarea, output from
        <code>plot</code> commands is automatically rendered to SVG and embedded
-       onto the page.  Errors messages and other output (such as from the
-       <code>stats</code> or <code>print</code> commands) are also rendered on
+       onto the page.  Error messages and other output (such as from the
+       <code>stats</code> or <code>print</code> commands) is also rendered on
        the page.
       </p>
       <p>
