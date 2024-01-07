@@ -89,7 +89,7 @@ class Storage
     Dir.mkdir "#{@path}/db" if !Dir.exists? "#{@path}/db"
     Dir.mkdir "#{@path}/cache" if !Dir.exists? "#{@path}/cache"
     File.write "#{@path}/cache/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n" if !File.exists? "#{@path}/cache/CACHEDIR.TAG"
-    @db = DB.open "sqlite3://#{@path}/db/db.sqlite3"
+    @db = DB.open "sqlite3://#{@path}/db/db.sqlite3?foreign_keys=ON"
     init_schema
     @xsrf_secret = @db.scalar("SELECT value FROM globals WHERE key = 'xsrf_secret'").as(Bytes)
   end
@@ -136,6 +136,18 @@ class Storage
       @db.exec "ALTER TABLE queries ADD COLUMN copy int"
       ver += 1
     end
+    if ver == 4
+      @db.exec <<-SQL
+      CREATE TABLE queries_tags (
+        query  int NOT NULL REFERENCES queries (id) ON DELETE CASCADE ON UPDATE CASCADE,
+        tag    text NOT NULL,
+        PRIMARY KEY(query, tag)
+      ) STRICT
+      SQL
+      @db.exec %{CREATE INDEX queries__user ON queries (user)}
+      @db.exec %{CREATE INDEX queries_tags__tag ON queries_tags (tag)}
+      ver += 1
+    end
     @db.exec "PRAGMA user_version = #{ver}"
   end
 
@@ -148,26 +160,34 @@ class Storage
   end
 
   def save_query(query, user_id, user_name, is_admin)
-    @db.exec "INSERT INTO users (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", user_id, user_name
-    id = query.save.try(&.to_i64) || Random::Secure.rand(Int64)
-    params = query.stored_params
-    copy = query.copy.try &.to_i64
-    # XXX: While the WHERE clause below will prevent users from overwriting
-    # each other's queries, this code still allows someone to save a query
-    # with a chosen, non-random, ID. Not really a problem, I guess?
-    @db.scalar(%{\
-      INSERT INTO queries (id, visibility, user, title,                                     sql, graph, copy, params) \
-                   VALUES (?1, ?2,         ?3,   coalesce(nullif(?4, ''), 'Unnamed query'), ?5,  ?6,    ?7,   ?8) \
-      ON CONFLICT (id) DO UPDATE SET \
-        updated = unixepoch('now'), \
-        visibility = ?2, \
-        title = coalesce(nullif(?4, ''), title), \
-        sql = ?5, \
-        graph = ?6, \
-        params = ?8
-      #{ is_admin ? "" : "WHERE user = ?3" }
-      RETURNING id\
-    }, id, query.vis.value, user_id, query.title, query.input, params["plot"]? ? 1 : 0, copy == id ? nil : copy, params.to_s).as(Int64)
+    @db.transaction do |trans|
+      db = trans.connection
+      db.exec "INSERT INTO users (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", user_id, user_name
+
+      id = query.save.try(&.to_i64) || Random::Secure.rand(Int64)
+      params = query.stored_params
+      copy = query.copy.try &.to_i64
+      # XXX: While the WHERE clause below will prevent users from overwriting
+      # each other's queries, this code still allows someone to save a query
+      # with a chosen, non-random, ID. Not really a problem, I guess?
+      id = db.scalar(%{\
+        INSERT INTO queries (id, visibility, user, title,                                     sql, graph, copy, params) \
+                     VALUES (?1, ?2,         ?3,   coalesce(nullif(?4, ''), 'Unnamed query'), ?5,  ?6,    ?7,   ?8) \
+        ON CONFLICT (id) DO UPDATE SET \
+          updated = unixepoch('now'), \
+          visibility = ?2, \
+          title = coalesce(nullif(?4, ''), title), \
+          sql = ?5, \
+          graph = ?6, \
+          params = ?8
+        #{ is_admin ? "" : "WHERE user = ?3" }
+        RETURNING id\
+      }, id, query.vis.value, user_id, query.title, query.input, params["plot"]? ? 1 : 0, copy == id ? nil : copy, params.to_s).as(Int64)
+
+      db.exec "DELETE FROM queries_tags WHERE query = ?1", id
+      query.tags.each {|t| db.exec "INSERT INTO queries_tags (query, tag) VALUES (?1, ?2)", id, t}
+      id
+    end.not_nil!
   end
 
   def load_query(id)
@@ -189,7 +209,7 @@ class Storage
     @db.exec "DELETE FROM queries WHERE id = ?1", id
   end
 
-  private def internal_queries(sel : String, order : String? = nil, visibility : Int32? = nil, graph : Bool? = nil, user : String? = nil, search : String? = nil, limit : Int64? = nil, offset : Int64? = nil)
+  private def internal_queries(sel : String, order : String? = nil, visibility : Int32? = nil, graph : Bool? = nil, tag : String? = nil, user : String? = nil, search : String? = nil, limit : Int64? = nil, offset : Int64? = nil)
     @db.query "\
       SELECT #{sel} \
         FROM queries q \
@@ -197,12 +217,13 @@ class Storage
        WHERE (1 IN(1,?1,?2,?3,?4,?5,?6))
              #{user ? "AND q.user = ?1" : ""} \
              #{visibility ? "AND q.visibility = ?2" : ""} \
-             #{graph != nil ? "AND q.graph = ?3" : ""} \
+             #{graph == nil ? "" : graph ? "AND graph <> 0" : "AND graph = 0"} \
+             #{tag && tag != "" ? "AND EXISTS(SELECT 1 FROM queries_tags t WHERE t.query = q.id AND t.tag = ?3)" : ""} \
              #{search ? "AND (q.title REGEXP ?4 OR q.sql REGEXP ?4)" : ""} \
              #{order ? "ORDER BY #{order}" : ""} \
              #{limit ? "LIMIT ?5" : ""} \
              #{offset ? "OFFSET ?6" : ""}",
-       user, visibility, graph, search, limit, offset
+       user, visibility, tag, search, limit, offset
   end
 
   def queries(**args)
@@ -219,6 +240,14 @@ class Storage
       yield q.read id: Int64, visibility: Int32, title: String, graph: Int64, created: Int64, updated: Int64, user_id: String, user_name: String
     end
     q.close
+  end
+
+  def tags(id : Int64)
+    @db.query_all "SELECT tag FROM queries_tags WHERE query = ?1 ORDER BY tag", id, as: String
+  end
+
+  def tags
+    @db.query_all "SELECT DISTINCT tag FROM queries_tags ORDER BY tag", as: String
   end
 
   class Cache < IO
@@ -349,7 +378,7 @@ storage = Storage.new config.storage
 
 
 class Query
-  getter input, title, vis, save : Id?
+  getter input, title, vis, tags : Array(String), save : Id?
   getter plot, gw, gh
 
   @plot : String = ""
@@ -385,6 +414,7 @@ class Query
     @vis = (params["vis"]? || "").to_i?.try {|v| v >= 0 && v <= 2 ? Visibility.new v : Visibility::Public} || Visibility::Public
     @save = params["save"]?.try {|v| Id.from_s? v}
     @copy = params["copy"]?.try {|v| Id.from_s? v}
+    @tags = (params["tags"]?||"").split(/[\s,]+/).map(&.downcase).reject!(/[^a-z0-9\/_-]/).reject ""
     load_params params
   end
 
@@ -395,6 +425,7 @@ class Query
     @title = q[:title]
     @input = q[:sql]
     @vis = Visibility.new q[:visibility]
+    @tags = storage.tags id.to_i64
     @user_id = q[:user_id]
     @user_name = q[:user_name]
     @created = Time.unix q[:created]
@@ -435,6 +466,7 @@ class Query
     p["vis"] = vis.value.to_s if vis != Visibility::Public
     p["title"] = title if title != ""
     save.try {|s| p["save"] = s.to_s}
+    p["tags"] = tags.join ", " unless tags.empty?
     p
   end
 
@@ -956,7 +988,7 @@ module HTML
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 's'; end
     def self.label; "Save"; end
-    def self.params; ["title","vis","save"]; end
+    def self.params; ["title","vis","tags","save"]; end
     def pre_header(io)
       # Need to ensure that the first submit button in the form is our save button,
       # otherwise hitting the enter key in an input won't save.
@@ -969,7 +1001,7 @@ module HTML
         unless has_q
           io << %{\
             <fieldset>\
-              <label for="save">Target</label>\
+              <label for="save">Destination</label>\
               <select id="save" name="save">\
                 <option value="">New query</option>\
                 <optgroup label="Overwrite existing query">}
@@ -993,6 +1025,11 @@ module HTML
         <fieldset>\
           <label for="title">Title</label>\
           <input type="text" id="title" name="title" value="} << HTML.esc(@query.title) << %{">\
+        </fieldset>\
+        <fieldset>\
+          <label for="tags">Tags</label>\
+          <input type="text" id="tags" name="tags" pattern="^[a-z0-9, /_-]+$" value="} << HTML.esc(@query.tags.join ", ") << %{">\
+          <br><small>Optional, comma separated list of tags. Tags must match <code>[a-z0-9/_-]+</code></small>
         </fieldset>\
         <fieldset>\
           <label for="vis">Visibility</label>\
@@ -1042,6 +1079,9 @@ module HTML
           <p class="sub">by <a href="/~} << HTML.esc(@query.user_id||"") << %{">} << HTML.esc(@query.user_name||"") << %{</a> \
             on } << @query.created.not_nil!.to_s("%F")
         io << ", last modified " << @query.updated.not_nil!.to_s("%F") if @query.created.not_nil!.date != @query.updated.not_nil!.date
+        @query.tags.each do |t|
+          io << %{<a class="tag" href="/browse?t=} << HTML.esc(t) << %{">} << HTML.esc(t) << %{</a>}
+        end
         if @query.copy && (@query.copy_user_id == @ctx.user_id || @query.copy_vis == Query::Visibility::Public)
           io << %{<br>based on <a href="/} << @query.copy.not_nil! << %{">} << HTML.esc(@query.copy_title.not_nil!) << %{</a>}
           io << %{ by <a href="/~} << HTML.esc(@query.copy_user_id.not_nil!) << %{">} << HTML.esc(@query.copy_user_name.not_nil!) << %{</a>} if @query.copy_user_id != @query.user_id
@@ -1108,22 +1148,25 @@ module HTML
       own ? "My Queries" : (@user_name.try {|v| "Queries by #{v}"}) || "Browse queries"
     end
     def to_s(io)
+      params = @ctx.query_params
       begin
-        search = @ctx.query_params["q"]
+        search = params["q"]
         Regex.new search
       rescue
-        search = @ctx.query_params["q"]?.try {|p| Regex.escape p}
+        search = params["q"]?.try {|p| Regex.escape p}
       end
       args = {
         user: @user_id,
-        visibility: own || @ctx.admin? ? (@ctx.query_params["v"]? || (own ? "" : "2")).to_i?.try(&.clamp 0, 2) : 2,
-        graph: @ctx.query_params["g"]?.try {|v| v == "" ? nil : v != "0"},
+        visibility: own || @ctx.admin? ? (params["v"]? || (own ? "" : "2")).to_i?.try(&.clamp 0, 2) : 2,
+        graph: params["g"]?.try {|v| v == "" ? nil : v != "0"},
+        tag: params["t"]?,
         search: !search || search == "" ? nil : %{(?i:#{search})},
       }
       total = @ctx.storage.queries **args
       per_page = @ctx.config.queries_per_page
       max_page = ((total + per_page - 1) // per_page).clamp(1, 100_000)
-      page = ((@ctx.query_params["p"]?||"1").to_i?||1).clamp(1, max_page)
+      page = ((params["p"]?||"1").to_i?||1).clamp(1, max_page)
+      params.delete_all "p"
       io << "<h2>" << HTML.esc(title) << "</h2>"
       if total == 0 && page == 1 && args[:visibility] == (own ? nil : 2) && !args[:search]
         io << "<p>"
@@ -1136,17 +1179,25 @@ module HTML
         <form><fieldset class="tableopts">\
           <select name="s">\
             <option value="">Recently updated</option>\
-            <option value="cd"} << (@ctx.query_params["s"]? == "cd" ? " selected" : "") << %{>Newest</option>\
-            <option value="ca"} << (@ctx.query_params["s"]? == "ca" ? " selected" : "") << %{>Oldest</option>\
-            <option value="ta"} << (@ctx.query_params["s"]? == "ta" ? " selected" : "") << %{>Title</option>\
+            <option value="cd"} << (params["s"]? == "cd" ? " selected" : "") << %{>Newest</option>\
+            <option value="ca"} << (params["s"]? == "ca" ? " selected" : "") << %{>Oldest</option>\
+            <option value="ta"} << (params["s"]? == "ta" ? " selected" : "") << %{>Title</option>\
           </select>\
           <select name="g">\
             <option value="">- graph -</option>\
-            <option value="0"} << (@ctx.query_params["g"]? == "0" ? " selected" : "") << %{>No graph</option>\
-            <option value="1"} << (@ctx.query_params["g"]? == "1" ? " selected" : "") << %{>Has graph</option>\
+            <option value="0"} << (params["g"]? == "0" ? " selected" : "") << %{>No graph</option>\
+            <option value="1"} << (params["g"]? == "1" ? " selected" : "") << %{>Has graph</option>\
           </select>}
+      tags = @ctx.storage.tags
+      unless tags.empty?
+        io << %{<select name="t"><option value="">- tag -</option>}
+        tags.each do |t|
+          io << %{<option value="} << HTML.esc(t) << %{"} << (t == args[:tag] ? " selected" : "") << ">" << HTML.esc(t) << "</option>"
+        end
+        io << "</select>"
+      end
       if own || @ctx.admin?
-        io << %{
+        io << %{\
           <select name="v">\
             <option value="a">- visibility -</option>\
             <option value="0"} << (args[:visibility] == 0 ? " selected" : "") << %{>Private</option>\
@@ -1160,7 +1211,7 @@ module HTML
         io << %{</select>}
       end
       io << %{
-          <input type="text" name="q" placeholder="Regexp search..." value="} << HTML.esc(@ctx.query_params["q"]?||"") << %{">\
+          <input type="text" name="q" placeholder="Regexp search..." value="} << HTML.esc(params["q"]?||"") << %{">\
           <button type="submit">Update</button>\
         </fieldset></form>}
       if total == 0
@@ -1179,7 +1230,7 @@ module HTML
             <th>Title</th>\
           </tr></thead>\
           <tbody>"
-      order = case @ctx.query_params["s"]?
+      order = case params["s"]?
               when "cd"; "q.created DESC"
               when "ca"; "q.created"
               when "ta"; "q.title, q.updated DESC"
@@ -1197,9 +1248,13 @@ module HTML
         else
           io << "<td></td>"
         end
-        io << %{\
-          <td><a href="/} << Query::Id.new(row[:id]) << %{">} << HTML.esc(row[:title]) << "</a></td>\
-          </tr>"
+        io << %{<td>\
+            <a href="/} << Query::Id.new(row[:id]) << %{">} << HTML.esc(row[:title]) << "</a>"
+        @ctx.storage.tags(row[:id]).each do |t|
+          params["t"] = t;
+          io << %{<a class="tag" href="?} << params << %{">} << HTML.esc(t) << "</a>"
+        end
+        io << "</td></tr>"
       end
       io << "\
           </tbody>\

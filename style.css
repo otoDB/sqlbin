@@ -86,7 +86,7 @@ fieldset.form label {
 button, input[type=text], textarea, select {
     padding: 2px 5px;
 }
-#save, #title { width: 400px }
+#save, #title, #tags { width: 400px }
 
 .graph-form {
     display: flex;
@@ -105,6 +105,16 @@ table, pre, fieldset.tableopts, p {
 }
 ul, ol {
     margin: 5px 0 10px 30px;
+}
+.tag {
+    display: inline-block;
+    color: #000;
+    text-decoration: none;
+    font-size: small;
+    padding: 0 4px;
+    background: #eee;
+    border: solid 1px #aaa;
+    margin: 0 3px;
 }
 
 .about, .about-graph {
