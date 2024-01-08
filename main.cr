@@ -918,17 +918,17 @@ module HTML
       io << %{\
         <fieldset class="graph-form">\
           <div>\
-          <a href="/about-graph" target="_blank">Help</a><br>\
+          <a tabindex="4" href="/about-graph" target="_blank">Help</a><br>\
           <br>\
           <label>Width<br>\
-          <input type="text" name="gw" value="} << @query.gw << %{">\
+          <input tabindex="2" type="text" name="gw" value="} << @query.gw << %{">\
           </label>\
           <label>Height<br>\
-          <input type="text" name="gh" value="} << @query.gh << %{">\
+          <input tabindex="2" type="text" name="gh" value="} << @query.gh << %{">\
           </label>\
-          <button type="submit" name="tab" value="g">Update</button>\
+          <button tabindex="2" type="submit" name="tab" value="g">Update</button>\
           </div>\
-          <textarea placeholder="Gnuplot script goes here" rows="10" name="plot">} << HTML.esc(@query.plot) << %{</textarea>\
+          <textarea tabindex="1" placeholder="Gnuplot script goes here" rows="10" name="plot">} << HTML.esc(@query.plot) << %{</textarea>\
         </fieldset>\
       } unless @query.id
       HTML.gnuplot(path, io) do |wr|
@@ -967,7 +967,7 @@ module HTML
     def self.label; "Export"; end
     def but(ext, label)
       id = @query.id
-      id ? %{<a href="/#{id}.#{ext}">#{label}</a>} : %{<button type="submit" name="export" value="#{ext}">#{label}</button>}
+      id ? %{<a href="/#{id}.#{ext}">#{label}</a>} : %{<button tabindex="1" type="submit" name="export" value="#{ext}">#{label}</button>}
     end
     def to_s(io)
       io << "\
@@ -1002,7 +1002,7 @@ module HTML
           io << %{\
             <fieldset>\
               <label for="save">Destination</label>\
-              <select id="save" name="save">\
+              <select tabindex="1" id="save" name="save">\
                 <option value="">New query</option>\
                 <optgroup label="Overwrite existing query">}
           has_q = true
@@ -1024,23 +1024,23 @@ module HTML
       io << %{\
         <fieldset>\
           <label for="title">Title</label>\
-          <input type="text" id="title" name="title" value="} << HTML.esc(@query.title) << %{">\
+          <input tabindex="1" type="text" id="title" name="title" value="} << HTML.esc(@query.title) << %{">\
         </fieldset>\
         <fieldset>\
           <label for="tags">Tags</label>\
-          <input type="text" id="tags" name="tags" pattern="^[a-z0-9, /_-]+$" value="} << HTML.esc(@query.tags.join ", ") << %{">\
+          <input tabindex="1" type="text" id="tags" name="tags" pattern="^[a-z0-9, /_-]+$" value="} << HTML.esc(@query.tags.join ", ") << %{">\
           <br><small>Optional, comma separated list of tags. Tags must match <code>[a-z0-9/_-]+</code></small>
         </fieldset>\
         <fieldset>\
           <label for="vis">Visibility</label>\
-          <select id="vis" name="vis">\
+          <select tabindex="1" id="vis" name="vis">\
             <option value="0"} << (@query.vis == Query::Visibility::Private  ? " selected" : "") << %{>Private</option>\
             <option value="1"} << (@query.vis == Query::Visibility::Unlisted ? " selected" : "") << %{>Unlisted</option>\
             <option value="2"} << (@query.vis == Query::Visibility::Public   ? " selected" : "") << %{>Public</option>\
           </select>\
         </fieldset>\
         <fieldset>\
-          <button type="submit" formmethod="post" name="xsrf" value="} << @ctx.xsrf_token << %{">Save</button>\
+          <button tabindex="1" type="submit" formmethod="post" name="xsrf" value="} << @ctx.xsrf_token << %{">Save</button>\
         </fieldset>\
         </fieldset>}
     end
@@ -1109,21 +1109,21 @@ module HTML
       else
         io << %{\
         <form>\
-          <textarea placeholder="SQL goes here..." name="sql" \
+          <textarea tabindex="1" placeholder="SQL goes here..." name="sql" \
               rows=} << (@query.input.count('\n')+1).clamp(10,20) <<
               ">" << HTML.esc(@query.input) << %{</textarea>\
           <nav>}
         tab_obj.pre_header io if tab_obj.responds_to? :pre_header
         tabs.each do |t|
           next if !t.responds_to? :label
-          io << %{<button type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
+          io << %{<button tabindex="5" type="submit" class="tab} << (t == tab ? " sel" : "") << %{" name="tab" value="} << t.id << %{">}
           io << t.label << %{</button>}
           t.params.each do |p|
             io << %{<input type="hidden" name="} << p << %{" value="} << HTML.esc(params[p]) << %{">} if params[p]?
           end if t != tab && t.responds_to? :params
         end
         if tab.in?(QueryTable, QueryExplain, QueryGraph)
-          io << %{<button type="submit" name="tab" value="} << tab.id << %{">Run</button>}
+          io << %{<button tabindex="1" type="submit" name="tab" value="} << tab.id << %{">Run</button>}
         end
         io << "</nav>"
       end
