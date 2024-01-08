@@ -740,6 +740,29 @@ module HTML
 
   def self.esc(s, br : Bool = false); Escape.new(s, br); end
 
+  # Icons from lucide.dev
+  enum Icon
+    ArrowRightCircle
+    CircleEqual
+    KeyRound
+    LineChart
+    Search
+    SearchSlash
+
+    def to_s(io)
+      io << %{<svg xmlns="http://www.w3.org/2000/svg" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">}
+      io << case self
+      in ArrowRightCircle then %{<circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="m12 16 4-4-4-4"/>}
+      in CircleEqual then %{<path d="M7 10h10"/><path d="M7 14h10"/><circle cx="12" cy="12" r="10"/>}
+      in KeyRound then %{<path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5"/>}
+      in LineChart then %{<path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/>}
+      in Search then %{<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>}
+      in SearchSlash then %{<path d="m13.5 8.5-5 5"/><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>}
+      end
+      io << "</svg>"
+    end
+  end
+
   def self.sql_error(io, ex)
     io << "<h2>SQL error</h2>"
     io << "<p>" << esc(ex.message.as(String)) << "</p>"
@@ -1242,9 +1265,7 @@ module HTML
         io << "<td>" << Query::Visibility.new(row[:visibility]) << "</td>" if show_vis
         io << %{<td><a href="/~} << row[:user_id] << %{">} << row[:user_name] << %{</a></td>} if !@user_id
         if row[:graph] != 0
-          io << %{<td class="icons"><a title="Graph" href="/} << Query::Id.new(row[:id]) << %{/g">\
-              <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>\
-            </a></td>}
+          io << %{<td class="icons"><a title="Graph" href="/} << Query::Id.new(row[:id]) << %{/g">} << HTML::Icon::LineChart << "</a></td>"
         else
           io << "<td></td>"
         end
@@ -1376,6 +1397,40 @@ module HTML
     def html_class; "schema" end
     def title; "Database Schema" end
 
+    enum IndexType
+      Primary
+      Unique
+      Partial
+      Index
+
+      def self.new(ind)
+        case
+        when ind[:primary] then Primary
+        when ind[:unique] then Unique
+        when ind[:partial] then Partial
+        else Index
+        end
+      end
+
+      def icon
+        case self
+        in Primary then HTML::Icon::KeyRound
+        in Unique then HTML::Icon::CircleEqual
+        in Partial then HTML::Icon::SearchSlash
+        in Index then HTML::Icon::Search
+        end
+      end
+
+      def label
+        case self
+        in Primary then "Primary key"
+        in Unique then "Unique index"
+        in Partial then "Partial index"
+        in Index then "Index"
+        end
+      end
+    end
+
     def table_info(io, oid)
       indices = @ctx.db.query_all %{\
         SELECT c.relname, i.indkey, indnkeyatts, i.indisunique, i.indisprimary, i.indpred IS NOT NULL \
@@ -1385,12 +1440,9 @@ module HTML
          ORDER BY i.indisprimary DESC, i.indisunique DESC, i.indexrelid \
       }, oid, as: {name: String, cols: Array(Int16), nkeys: Int16, unique: Bool, primary: Bool, partial: Bool}
 
-      num_unique, num_index, num_partial = 0, 0, 0
-      indices.each do |ind|
-        num_unique += 1 if ind[:unique] && !ind[:primary]
-        num_index += 1 if !ind[:unique] && !ind[:partial]
-        num_partial += 1 if !ind[:unique] && ind[:partial]
-      end
+      ind_nums = Hash(IndexType,Int32).new 0, 4
+      indices.each {|ind| ind_nums.update(IndexType.new ind) {|v| v+1}}
+      ind_names = {} of String => Char
 
       refs = @ctx.db.query_all %{\
         SELECT c.conname, c.conkey, n.nspname, t.relname, \
@@ -1403,8 +1455,10 @@ module HTML
          WHERE c.contype = 'f' AND c.conrelid = $1 \
       }, oid, as: {name: String, cols: Array(Int16), fschema: String, fname: String, fcols: Array(String)}
 
+      even = false;
+
       @ctx.db.query_each(%{\
-        SELECT a.attnum, a.attname, t.typname, a.atttypmod, a.attnotnull \
+        SELECT a.attnum, a.attname, t.typname, a.atttypmod, a.attnotnull, col_description($1, a.attnum) \
           FROM pg_catalog.pg_attribute a \
           JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
          WHERE NOT a.attisdropped \
@@ -1412,59 +1466,56 @@ module HTML
            AND a.attrelid = $1 \
          ORDER BY a.attnum \
       }, oid) do |rs|
-        num, col, type, mod, notnull = rs.read(Int16, String, String, Int32, Bool)
-        io << %{<tr>\
+        num, col, type, mod, notnull, comment = rs.read(Int16, String, String, Int32, Bool, String?)
+        io << %{\n  <tr class="attr} << (even ? " even" : "") << %{">\
+          <td></td>\
           <td>} << col << %{</td>\
           <td>} << (type[0] == '_' ? "#{type[1..]}[]" : type) <<
                    (type == "varchar" && mod != -1 ? "(#{mod-4})" : "") <<
-                   (notnull ? " not null" : "") << %{</td>\
+                   (notnull ? "" : %{<strong title="can be null">?</strong>}) << %{</td>\
           <td>}
+        even = !even
 
-        comma = false
-        # XXX: This representation can be a bit confusing for partial or expression indices
         indices.each do |ind|
           off = ind[:cols].index(num) || next
-          io << ',' if comma
-          comma = true
-          io << " " << (ind[:primary] ? "PRIMARY KEY" : ind[:unique] ? "UNIQUE" : ind[:partial] ? "PARTIAL INDEX" : "INDEX")
+          itype = IndexType.new ind
+          io << %{ <span title="} << itype.label << " " << HTML.esc(ind[:name]) << %{">} << itype.icon << "</span>"
           # index names are only interesting for disambiguation, don't output when there's no ambiguity.
-          need_name = ind[:cols].size > 1 && !ind[:primary] && (ind[:unique] ? num_unique > 1 : ind[:partial] ? num_partial > 1 : num_index > 1)
+          need_name = ind[:cols].size > 1 && ind_nums[itype] > 1
           if need_name || ind[:cols].size > 1
-            io << "["
-            io << ind[:name] if need_name
+            io << "<sup>"
+            io << ind_names.put_if_absent(ind[:name], 'A' + ind_names.size) if need_name
             io << " " if need_name && ind[:cols].size > 1
             io << (off+1) << "/" << ind[:nkeys] if ind[:cols].size > 1
-            io << "]"
+            io << "</sup>"
           end
         end
 
+        io << "</td><td>"
+
         refs.each do |ref|
           off = ref[:cols].index(num) || next
-          io << ',' if comma
-          comma = true
-          io << " REFERENCES"
-          io << '[' << (off+1) << '/' << ref[:cols].size << ']' if ref[:cols].size > 1
-          io << %{ <a href="#} << HTML.esc(ref[:fschema]) << "." << HTML.esc(ref[:fname]) << %{">} << HTML.esc(ref[:fname]) << "</a>"
+          io << %{ <span title="Foreign key } << HTML.esc(ref[:name]) << %{">} << HTML::Icon::ArrowRightCircle << "</span>"
+          io << "<sup>" << (off+1) << '/' << ref[:cols].size << "</sup>" if ref[:cols].size > 1
+          io << %{<a href="#} << HTML.esc(ref[:fschema]) << "." << HTML.esc(ref[:fname]) << %{">} << HTML.esc(ref[:fname]) << "</a>"
           io << '.' << HTML.esc(ref[:fcols][off])
         end
 
-        io << %{</td>\
-          </tr>}
+        io << "</td><td>" << HTML.esc(comment||"", true) << "</td></tr>"
       end
     end
 
     def to_s(io)
-      # TODO: comments. Also, current styling is awful.
       relations = @ctx.db.query_all %{\
-        SELECT c.oid, n.nspname, c.relname, c.relkind, c.reltuples \
+        SELECT c.oid, n.nspname, c.relname, c.relkind, c.reltuples, obj_description(c.oid, 'pg_class') \
           FROM pg_catalog.pg_class c \
           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          WHERE n.nspname !~ '^(pg_|information_schema)' \
            AND relkind IN('r', 'v', 'f', 'p', 'm') \
          ORDER BY n.nspname, c.relname
-      }, as: {UInt32, String, String, Char, Float32}
+      }, as: {UInt32, String, String, Char, Float32, String?}
       last_schema = ""
-      relations.each do |(oid, schema, name, kind, tuples)|
+      relations.each do |(oid, schema, name, kind, tuples, comment)|
         if last_schema != schema
           io << "</table>" if last_schema != ""
           last_schema = schema
@@ -1472,10 +1523,9 @@ module HTML
           io << "<table>"
         end
         id = HTML.esc "#{schema}.#{name}"
-        io << %{\
-          <tr class="spacer"></tr>\
+        io << %{\n\
           <tr class="relation" id="} << id << %{">\
-            <td colspan=3>} << (
+            <td colspan=6>} << (
                 case kind
                 when 'm'; "MATERIALIZED VIEW"
                 when 'v'; "VIEW"
@@ -1486,9 +1536,13 @@ module HTML
               ) << " <strong>" << HTML.esc(name) << "</strong> \
               " << (tuples >= 0 ? "(~#{tuples.humanize} rows) " : "") << %{\
               <a href="#} << id << %{">¶</a>\
-            </td>
-          </td>}
+            </td>\
+          </tr>}
+        if comment
+          io << %{\n <tr class="relation-comment"><td colspan=6>} << HTML.esc(comment, true) << "</td></tr>"
+        end
         table_info io, oid
+        io << %{\n<tr class="spacer"></tr>}
       end
       io << "</table>" if last_schema != ""
     end
@@ -1804,7 +1858,7 @@ end
 
 server = HTTP::Server.new do |context|
   req, res = context.request, context.response
-  puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
+  STDERR.puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
 
   if req.path == "/robots.txt"
     res.content_type = "text/plain"

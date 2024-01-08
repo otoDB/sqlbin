@@ -130,11 +130,12 @@ td, th {
     padding: 1px 7px 1px 3px;
 }
 td.icons {
-    padding: 0 3px;
+    padding: 0 2px;
 }
-td.icons svg {
+svg.icon {
     height: 1lh;
     width: 1lh;
+    margin: 3px 1px -4px 0;
 }
 .results td, .results th {
     font-size: small;
@@ -150,7 +151,7 @@ table.stripe tr:nth-child(even) {
     font-family: monospace;
 }
 .schema .spacer {
-    height: 10px;
+    height: 20px;
 }
 .schema .relation td {
     background-color: #eee;
@@ -158,8 +159,28 @@ table.stripe tr:nth-child(even) {
 .schema .relation a {
     text-decoration: none;
     font-size: small;
+    float: right;
 }
-.schema tr:not(.relation) td:first-child { padding-left: 20px }
+.schema .relation:target td {
+    background-color: #ddf;
+}
+.schema .relation-comment td {
+    font-family: sans-serif;
+    font-size: small;
+    padding: 3px 5px 5px 10px;
+    color: #077;
+}
+.schema .attr td:first-child {
+    width: 20px;
+}
+.schema .even td:not(:first-child) {
+    background-color: #eee;
+}
+.schema .attr td:last-child {
+    font-size: small;
+    font-family: sans-serif;
+    color: #077;
+}
 
 .hidden {
     display: none;
