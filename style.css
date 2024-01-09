@@ -133,6 +133,9 @@ td.icons {
     padding: 0 2px;
 }
 svg.icon {
+    /* Provide a fallback for older browsers that don't understand the lh unit */
+    height: 20px;
+    width: 20px;
     height: 1lh;
     width: 1lh;
     margin: 3px 1px -4px 0;
