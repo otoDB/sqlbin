@@ -5,10 +5,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 # SQLBin
 
-SQLBin is a simple, fast, lightweight, efficient, JavaScript-free,
-AGPL-licensed, single-binary, boringly-named and equally plain-looking
-multi-user web interface for running and sharing queries against a PostgreSQL
-database, written in Crystal.
+SQLBin is a simple, fast, lightweight, efficient, AGPL-licensed, single-binary,
+boringly-named and equally plain-looking multi-user web interface for running
+and sharing queries against a PostgreSQL database, written in Crystal.
 
 A live demo can be found at [sqlbin.vndb.org](https://sqlbin.vndb.org/).
 

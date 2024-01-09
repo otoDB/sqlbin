@@ -16,6 +16,9 @@ CSS_BODY = {{ `gzip -nc style.css`.stringify }}
 CSS_PATH = {{ "/" + `sha1sum style.css | head -c 16`.stringify + ".css" }}
 FAVICON = {{ read_file "favicon.ico" }}
 
+JS_BODY = {{ `gzip -nc lib/script.js`.stringify }}
+JS_PATH = {{ "/" + `sha1sum lib/script.js | head -c 16`.stringify + ".js" }}
+
 
 config_path = "config.ini"
 
@@ -817,7 +820,7 @@ module HTML
     def self.id; 'q'; end
     def self.label; "SQL"; end
     def to_s(io)
-      io << %{<pre>} << HTML.esc(@query.input) << %{</pre>}
+      io << %{<pre><code class="language-sql">} << HTML.esc(@query.input) << %{</code></pre>}
     end
   end
 
@@ -951,7 +954,9 @@ module HTML
           </label>\
           <button tabindex="2" type="submit" name="tab" value="g">Update</button>\
           </div>\
-          <textarea tabindex="1" placeholder="Gnuplot script goes here" rows="10" name="plot">} << HTML.esc(@query.plot) << %{</textarea>\
+          <div id="plotedit">\
+            <textarea tabindex="1" spellcheck="false" placeholder="Gnuplot script goes here" rows="10" name="plot">} << HTML.esc(@query.plot) << %{</textarea>\
+          </div>\
         </fieldset>\
       } unless @query.id
       HTML.gnuplot(path, io) do |wr|
@@ -1132,9 +1137,11 @@ module HTML
       else
         io << %{\
         <form>\
-          <textarea tabindex="1" placeholder="SQL goes here..." name="sql" \
+          <div id="sqledit">\
+          <textarea tabindex="1" spellcheck="false" placeholder="SQL goes here..." name="sql" \
               rows=} << (@query.input.count('\n')+1).clamp(10,20) <<
               ">" << HTML.esc(@query.input) << %{</textarea>\
+          </div>\
           <nav>}
         tab_obj.pre_header io if tab_obj.responds_to? :pre_header
         tabs.each do |t|
@@ -1157,6 +1164,7 @@ module HTML
       end
       io << %{<input type="hidden" name="copy" value="} << @query.copy.not_nil! << %{">} if @query.copy
       io << "</form>" if qid == nil
+      io << %{<script defer src="} << JS_PATH << %{"></script>} if qid == nil || tab == QuerySQL
     end
   end
 
@@ -1570,7 +1578,7 @@ module HTML
 
     def write(res)
       res.content_type = "text/html; charset=utf8"
-      res.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+      res.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; form-action 'self'; frame-ancestors 'none'"
       io = @ctx.compress_out
       io << %{\
         <!DOCTYPE html>\
@@ -1860,24 +1868,27 @@ server = HTTP::Server.new do |context|
   req, res = context.request, context.response
   STDERR.puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
 
-  if req.path == "/robots.txt"
+  case req.path
+  when "/robots.txt"
     res.content_type = "text/plain"
     res << "User-agent: *\nDisallow: /\n"
     next
-  end
-
-  if req.path == "/favicon.ico"
+  when "/favicon.ico"
     res.content_type = "image/vnd.microsoft.icon"
     res.headers["Cache-Control"] = "max-age=31536000"
     res << FAVICON
     next
-  end
-
-  if req.path == CSS_PATH
+  when CSS_PATH
     res.content_type = "text/css"
     res.headers["Cache-Control"] = "max-age=31536000"
     res.headers["Content-Encoding"] = "gzip"
     res.print CSS_BODY
+    next
+  when JS_PATH
+    res.content_type = "application/javascript"
+    res.headers["Cache-Control"] = "max-age=31536000"
+    res.headers["Content-Encoding"] = "gzip"
+    res.print JS_BODY
     next
   end
 

@@ -27,9 +27,6 @@ header li {
     margin: 0 0 5px 10px;
 }
 
-textarea {
-    width: 100%;
-}
 nav {
     border-bottom: 1px solid #000;
     display: flex;
@@ -92,9 +89,12 @@ button, input[type=text], textarea, select {
     display: flex;
     align-items: flex-end;
 }
-.graph-form > div {
+.graph-form > div:first-child {
     flex: 0;
     padding: 0 5px 0 10px;
+}
+.graph-form > div:last-child {
+    flex: 1;
 }
 .graph-form input, .graph-form button {
     width: 70px;
@@ -184,4 +184,76 @@ table.stripe tr:nth-child(even) {
 
 .hidden {
     display: none;
+}
+
+textarea, .edit-p {
+    width: 100%;
+    padding: 2px 5px;
+}
+#plotedit, #plotedit textarea, #plotedit .edit-p {
+    height: 170px;
+}
+#sqledit, #sqledit textarea, #sqledit .edit-p {
+    height: 200px;
+}
+.edit-d {
+    position: relative;
+}
+.edit-t, .edit-p {
+    position: absolute;
+    top: 0;
+    left: 0;
+    overflow: auto;
+    white-space: pre;
+    resize: none;
+    border: 1px solid #999;
+    margin: 0;
+}
+.edit-t, .edit-p, .edit-c, .edit-c * {
+    font-size: medium;
+    font-family: monospace;
+    line-height: 1.4;
+    tab-size: 2;
+}
+.edit-t {
+    z-index: 1;
+    caret-color: black;
+}
+.edit-t:not(.empty) {
+    color: transparent;
+    background: transparent;
+}
+.edit-p {
+    z-index: 0;
+}
+
+
+/* From prism.css, default theme, with some adjustments */
+
+.token.comment {
+    color: #077;
+}
+.token.punctuation {
+    color: #999;
+}
+.token.boolean,
+.token.number,
+.token.symbol {
+    color: #905;
+}
+.token.string,
+.token.builtin {
+    color: #690;
+}
+.token.operator {
+    color: #9a6e3a;
+}
+.token.keyword {
+    color: #07a;
+}
+.token.function {
+    color: #DD4A68;
+}
+.token.variable {
+    color: #e90;
 }
