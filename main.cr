@@ -1305,6 +1305,7 @@ module HTML
         <p>
          This website provides a simple and minimalistic interface to query a database with SQL.
          Queries can be saved and shared with others.
+         See the <a href="https://dev.yorhel.nl/sqlbin">SQLBin homepage</a> for more information.
         </p>
         <p><small>(This about page can be customized by setting ui.about in the configuration file)</small></p>
         HTML

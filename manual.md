@@ -1,14 +1,110 @@
-% SQLBin Manual
+% SQLBin Operational Manual
 <!--
 SPDX-FileCopyrightText: Yoran Heling <projects@yorhel.nl>
 SPDX-License-Identifier: AGPL-3.0-only
 -->
 
+# Installation
+
+See [the SQLBin homepage](https://dev.yorhel.nl/sqlbin) for the latest version
+and installation instructions.
+
 # Setup
 
-Run `sqlbin -c /path/to/config.ini`.
+## Database preparation
 
-*TODO: Reverse proxy configuration example*
+I'm assuming you already have a PostgreSQL database running that you'd like to
+query against. You'll want to setup a separate read-only user for SQLBin,
+because SQLBin by itself won't prevent writes.
+
+```sql
+CREATE ROLE <user> LOGIN PASSWORD '<password>';
+GRANT CONNECT ON DATABASE <db_name> TO <user>;
+GRANT USAGE ON SCHEMA public TO <user>;
+
+-- To grant read access to all tables:
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO <user>;
+
+-- Or to grant on a per-table basis
+GRANT SELECT ON <public_table_name> TO <user>;
+```
+
+Permissions can be granted on individual tables, views, functions, columns and
+even [rows](https://www.postgresql.org/docs/current/ddl-rowsecurity.html).
+Refer to the [PostgreSQL
+documentation](https://www.postgresql.org/docs/current/sql-grant.html) for more
+information.
+
+You can also set [various configuration
+parameters](https://www.postgresql.org/docs/current/runtime-config-client.html)
+for the user. The following are useful:
+
+```sql
+ALTER ROLE <user> SET timezone = 'UTC';
+ALTER ROLE <user> SET statement_timeout = '10 s';
+ALTER ROLE <user> SET default_transaction_read_only = true;
+```
+
+## Configure SQLBin
+
+Create a *config.ini*:
+
+```ini
+[server]
+db=postgresql://user:password@hostname/database
+storage=/path/to/sqlbin-data
+```
+
+See the [Configuration Directives](#configuration-directives) below for the
+available settings. Then simply run SQLBin:
+
+```sh
+sqlbin -c /path/to/config.ini
+```
+
+## Setup reverse proxy
+
+For single-user mode you can point your browser directly to the bind socket of
+SQLBin, but to support multiple accounts you'll need to put a proxy server in
+front that handles authentication and tells SQLBin which user is currently
+logged in.
+
+Here's a configuration example for nginx that queries another endpoint for
+authentication and then passes the user's credentials to SQLBin. The endpoint
+response can set the `X-USER-ID`, `X-USER-NAME` and `X-USER-ROLE` headers. If
+these headers are not set, the default anonymous credentials are used instead.
+
+```sh
+# Proxy this request to another endpoint to fetch user credentials.
+# FastCGI or other handlers can also be used instead.
+location = /auth-request-for-sqlbin {
+  internal;
+  proxy_pass_request_body off;
+  proxy_method GET;
+  proxy_set_header Content-Length "";
+  proxy_pass http://my-auth-endpoint/;  # <- Change this
+}
+auth_request /auth-request-for-sqlbin;
+
+# Now grab the response headers from the above endpoint and pass them to SQLBin.
+auth_request_set $auth_user_id   $upstream_http_x_user_id;
+auth_request_set $auth_user_name $upstream_http_x_user_name;
+auth_request_set $auth_user_role $upstream_http_x_user_role;
+proxy_set_header X-USER-ID   $auth_user_id;
+proxy_set_header X-USER-NAME $auth_user_name;
+proxy_set_header X-USER-ROLE $auth_user_role;
+
+proxy_pass http://127.0.0.1:8000/;  # <- Point this to your SQLBin server
+```
+
+Don't forget to add the following lines to SQLBin's *config.ini*:
+
+```ini
+[user]
+id_header=X-USER-ID
+name_header=X-USER-NAME
+role_header=X-USER-ROLE
+```
 
 # Configuration Directives
 
@@ -25,7 +121,8 @@ db
     strictly necessary for querying.
 
 storage
-:   Path where SQLBin can store data and cached queries.
+:   Path where SQLBin can store data and cached queries. The directory will be
+    created if it does not yet exist.
 
 bind
 :   URI for the HTTP server to bind to, supported formats are `tcp://ip:port/`,
@@ -94,9 +191,9 @@ role\_header
 ## `[cache]`
 
 SQLBin caches query results in order to provide a snappy user experience. Even
-if you'd prefer to always have fresh results from the database, caching queries
-for at least a few minutes will ensure that you can navigate the UI without too
-many delays.
+if you prefer to always have fresh results from the database, caching queries
+for at least a few minutes will ensure that the UI remains somewhat responsive
+when working with slower queries.
 
 min\_query\_time
 :   Minimum time, in seconds, a query needs to take before it is considered for
