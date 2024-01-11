@@ -40,8 +40,11 @@ parameters](https://www.postgresql.org/docs/current/runtime-config-client.html)
 for the user. The following are useful:
 
 ```sql
+-- Change the default display of timestamptz values.
 ALTER ROLE <user> SET timezone = 'UTC';
+-- Set a default maximum query execution time.
 ALTER ROLE <user> SET statement_timeout = '10 s';
+-- Defense-in-depth, don't rely on this because it can likely be bypassed.
 ALTER ROLE <user> SET default_transaction_read_only = true;
 ```
 
