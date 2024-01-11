@@ -506,6 +506,15 @@ class Query
       !@cache.writer
     end
 
+    # Rest of the code assumes that a PQError is a user error, i.e. bad query.
+    # These are caught and displayed to the user, whereas other error types
+    # result in a 500.
+    private def pqerr(msg)
+      PQ::PQError.new [
+        PQ::Frame::ErrorResponse::Field.new :message, msg, 77
+      ]
+    end
+
     # Based on PG::Statement.perform_query
     private def db_query(sql)
       @t1 = Time.monotonic
@@ -522,11 +531,25 @@ class Query
       when PQ::Frame::RowDescription
         fields = frame.fields
       when PQ::Frame::NoData
-        conn.expect_frame PQ::Frame::EmptyQueryResponse
-        conn.expect_frame PQ::Frame::ReadyForQuery
-        raise PQ::PQError.new [
-          PQ::Frame::ErrorResponse::Field.new :message, "Empty query", 77
-        ]
+        cause = conn.read
+        case cause
+        when PQ::Frame::EmptyQueryResponse
+          conn.expect_frame PQ::Frame::ReadyForQuery
+          raise pqerr "Empty query"
+        when PQ::Frame::CommandComplete
+          @conn.close # We can recover from this, but it could've been a SET and we don't want users to fiddle with connection parameters.
+          raise pqerr "Not a SELECT, EXPLAIN or SHOW"
+        when PQ::Frame::Unknown
+          @conn.close # Can't recover
+          case cause.type
+          when 'G', 'H', 'F' # CopyInResponse, CopyOutResponse, CopyFail
+            raise pqerr "Can't use COPY queries here"
+          else
+            raise "unexpected response, got #{cause}"
+          end
+        else
+          raise "unexpected response, got #{cause}"
+        end
       else
         raise "expected RowDescription or NoData, got #{frame}"
       end
@@ -539,6 +562,7 @@ class Query
       end
     rescue ex
       @cache.cancel
+      @conn.close unless ex.class == PQ::PQError # Connection is now in an invalid state, don't keep around
       raise ex
     end
 
