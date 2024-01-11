@@ -188,6 +188,9 @@ table.stripe tr:nth-child(even) {
 .hidden {
     display: none;
 }
+.strike {
+    text-decoration: line-through;
+}
 
 textarea, .edit-p {
     width: 100%;

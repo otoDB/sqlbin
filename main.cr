@@ -998,16 +998,39 @@ module HTML
       id ? %{<a href="/#{id}.#{ext}">#{label}</a>} : %{<button tabindex="1" type="submit" name="export" value="#{ext}">#{label}</button>}
     end
     def to_s(io)
+      has_dup = false
+      begin
+        results = @query.execute @ctx
+        set = Set(String).new
+        results.columns.each do |c|
+          has_dup = true if set === c.name
+          set << c.name
+        end
+      rescue ex
+        return HTML.sql_error io, ex
+      ensure
+        results.close if results
+      end
+
       io << "\
         <p>Select export format:</p>\
         <ul>\
-          <li>" << but("tsv", "TSV") << " - Tab-separated values, suitable for use with a PostgreSQL COPY command.</li>\
-          <li>" << but("csv", "CSV") << " - Comma-separated values, the shitty format everyone still uses.</li>\
-          <li>" << but("json", "JSON") << " - Convenient for scripting, not very efficient with large results.</li>\
+          <li>" << but("tsv", "TSV") << " - Tab-separated values, suitable for use with a PostgreSQL COPY command.</li>"
+      if has_dup
+        io << %{<li><span class="strike">SQL</span> - <small>Not available, your query has duplicate result column names. Rename or alias some columns to enable SQL export.</small></li>}
+      else
+        io << "<li>" << but("sql", "SQL") << " - TSV with some wrapper SQL statements for direct importing, creates a table named 'sqlbin_import'.</li>"
+      end
+      io << "<li>" << but("csv", "CSV") << " - Comma-separated values, the shitty format everyone still uses.</li>"
+      if has_dup
+        io << %{<li><span class="strike">JSON</span> - <small>Not available, your query has duplicate result column names. Rename or alias some columns to enable JSON export.</small></li>}
+      else
+        io << "<li>" << but("json", "JSON") << " - Convenient for scripting, not very efficient with large results.</li>"
+      end
+      io << "\
         </ul>\
         <p><small>\
-          (Exported data is truncated to the first " << @ctx.config.max_export_rows.format << " rows. \
-          JSON output is incorrect if the query has duplicate column names)\
+          (Exported data is truncated to the first " << @ctx.config.max_export_rows.format << " rows.)\
         </small></p>"
     end
   end
@@ -1698,33 +1721,50 @@ class Context
     io.close
   end
 
+  def write_tsv(io, results)
+    while results.row < self.config.max_export_rows && results.next
+      results.columns.size.times do |i|
+        io << '\t' if i > 0
+        v = results.read
+        if v
+          v.each_byte do |b|
+            case b
+            when 8 ; io << "\\b"
+            when 9 ; io << "\\t"
+            when 10; io << "\\n"
+            when 11; io << "\\v"
+            when 12; io << "\\f"
+            when 13; io << "\\r"
+            else io.write_byte b
+            end
+          end
+        else
+          io << "\\N"
+        end
+      end
+      io << '\n'
+    end
+  end
+
   def export_tsv(query)
     # We *could* just send a COPY command to Postgres directly, but then we
     # need to reimplement the whole caching layer. Seems easier to emulate the
     # way that Postgres writes TSV.
-    export_helper(query, "text/tab-separated-values", "tsv") do |io, results|
-      while results.row < self.config.max_export_rows && results.next
-        results.columns.size.times do |i|
-          io << '\t' if i > 0
-          v = results.read
-          if v
-            v.each_byte do |b|
-              case b
-              when 8 ; io << "\\b"
-              when 9 ; io << "\\t"
-              when 10; io << "\\n"
-              when 11; io << "\\v"
-              when 12; io << "\\f"
-              when 13; io << "\\r"
-              else io.write_byte b
-              end
-            end
-          else
-            io << "\\N"
-          end
-        end
+    export_helper(query, "text/tab-separated-values", "tsv") {|io, results| write_tsv io, results}
+  end
+
+  def export_sql(query)
+    export_helper(query, "application/sql", "sql") do |io, results|
+      io << "CREATE TABLE sqlbin_import (\n"
+      results.columns.each_with_index do |c, i|
+        io << "  " << PG::EscapeHelper.escape_identifier(c.name) << " " << (Query.type(c.oid)||"text")
+        io << ',' if i + 1 < results.columns.size
         io << '\n'
       end
+      io << ");\n"
+      io << "COPY sqlbin_import FROM STDIN;\n"
+      write_tsv io, results
+      io << "\\.\n"
     end
   end
 
@@ -1782,6 +1822,7 @@ class Context
   def export(query, format)
     case format
     when "tsv"; export_tsv query
+    when "sql"; export_sql query
     when "csv"; export_csv query
     when "json"; export_json query
     else not_found
@@ -1836,7 +1877,7 @@ class Context
     when "/schema"
       HTML::Render.new(self, HTML::SchemaPage.new self).write res
 
-    when /^\/([0-9a-f]{16})(?:\/([qtegxd])|\.(tsv|csv|json))?$/
+    when /^\/([0-9a-f]{16})(?:\/([qtegxd])|\.(tsv|sql|csv|json))?$/
       begin
         query = Query.new storage, $1
       rescue ex
