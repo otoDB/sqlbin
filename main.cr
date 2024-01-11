@@ -683,6 +683,46 @@ class Query
     end
   end
 
+  private def plot_val(val, io)
+    if val == nil
+      io << %{""}
+    elsif val && val.index /[\b\v\f\r\n\t "#]/
+      io << '"'
+      val.each_byte do |b|
+        case b
+        when 34; io << '\'' # ", unclear how to escape
+        when 8,9,10,11,12,13; io << ' ' # various forms of whitespace and newlines
+        else io.write_byte b
+        end
+      end
+      io << '"'
+    else
+      io << val
+    end
+  end
+
+  # Write gnuplot commands to io
+  def plot(ctx, results, io)
+    io << "set term svg size " << self.gw << "," << self.gh << "\n"
+    io << "set datafile columnheaders\n"
+    eod = Random::Secure.hex
+    io << "$data << EOD" << eod << "\n"
+    results.columns.each_with_index do |c, i|
+      io << ' ' if i > 0
+      plot_val c.name, io
+    end
+    io << '\n'
+    while results.row < ctx.config.max_plot_rows && results.next
+      results.columns.size.times do |i|
+        io << ' ' if i > 0
+        plot_val results.read, io
+      end
+      io << '\n'
+    end
+    io << "EOD" << eod << "\n"
+    io << self.plot
+  end
+
   @@type_names = Hash(Int32, String).new
   @@type_oids = TypeOids.new
 
@@ -771,7 +811,7 @@ module HTML
     io << "<p>" << esc(ex.message.as(String)) << "</p>"
   end
 
-  def self.gnuplot(path, io)
+  def self.gnuplot(path, io, embed = true)
     proc = Process.new command: path, args: {"-d"},
       input: Process::Redirect::Pipe,
       output: Process::Redirect::Pipe,
@@ -807,7 +847,7 @@ module HTML
     status = proc.wait
     raise "gnuplot exited with error: #{status}" if (!err || err == "") && !status.success?
   rescue ex
-    io << "<pre>" << HTML.esc(ex.message.as(String)) << "</pre>"
+    io << "<pre>" << HTML.esc(ex.message.as(String)) << "</pre>" if embed
   ensure
     if proc && !status
       proc.terminate graceful: false
@@ -916,25 +956,6 @@ module HTML
     def pre_header(io)
       io << %{<button class="hidden" type="submit" name="tab" value="g"></button>}
     end
-
-    def write_val(val, io)
-      if val == nil
-        io << %{""}
-      elsif val && val.index /[\b\v\f\r\n\t "#]/
-        io << '"'
-        val.each_byte do |b|
-          case b
-          when 34; io << '\'' # ", unclear how to escape
-          when 8,9,10,11,12,13; io << ' ' # various forms of whitespace and newlines
-          else io.write_byte b
-          end
-        end
-        io << '"'
-      else
-        io << val
-      end
-    end
-
     def to_s(io)
       path = @ctx.config.gnuplot_path
       unless path
@@ -962,24 +983,7 @@ module HTML
       HTML.gnuplot(path, io) do |wr|
         begin
           results = @query.execute @ctx
-          wr << "set term svg size " << @query.gw << "," << @query.gh << "\n"
-          wr << "set datafile columnheaders\n"
-          eod = Random::Secure.hex
-          wr << "$data << EOD" << eod << "\n"
-          results.columns.each_with_index do |c, i|
-            wr << ' ' if i > 0
-            write_val c.name, wr
-          end
-          wr << '\n'
-          while results.row < @ctx.config.max_plot_rows && results.next
-            results.columns.size.times do |i|
-              wr << ' ' if i > 0
-              write_val results.read, wr
-            end
-            wr << '\n'
-          end
-          wr << "EOD" << eod << "\n"
-          wr << @query.plot
+          @query.plot @ctx, results, wr
         rescue ex : PQ::PQError
           return HTML.sql_error io, ex
         ensure
@@ -1013,7 +1017,7 @@ module HTML
       end
 
       io << "\
-        <p>Select export format:</p>\
+        <p>Select data export format:</p>\
         <ul>\
           <li>" << but("tsv", "TSV") << " - Tab-separated values, suitable for use with a PostgreSQL COPY command.</li>"
       if has_dup
@@ -1032,6 +1036,14 @@ module HTML
         <p><small>\
           (Exported data is truncated to the first " << @ctx.config.max_export_rows.format << " rows.)\
         </small></p>"
+
+      if @query.plot != ""
+        io << "<p>Or export the graph:</p>\
+          <ul>\
+            <li>" << but("svg", "SVG") << " - The graph as displayed in your browser.</li>\
+            <li>" << but("plot", "Gnuplot script") << " - Full set of gnuplot commands to generate the above SVG.</li>\
+          </ul>"
+      end
     end
   end
 
@@ -1819,12 +1831,32 @@ class Context
     end
   end
 
+  def export_svg(query)
+    export_helper(query, "image/svg+xml", "svg") do |io, results|
+      path = self.config.gnuplot_path
+      raise "Gnuplot path not configured" unless path
+      # Our custom sqlbin-gnuplot build strips the XML decl for embedding, let's add it back.
+      io << "<?xml version='1.0' standalone='yes'?>\n"
+      HTML.gnuplot(path, io, false) do |wr|
+        query.plot self, results, wr
+      end
+    end
+  end
+
+  def export_plot(query)
+    export_helper(query, "text/plain", "plot") do |io, results|
+      query.plot self, results, io
+    end
+  end
+
   def export(query, format)
     case format
     when "tsv"; export_tsv query
     when "sql"; export_sql query
     when "csv"; export_csv query
     when "json"; export_json query
+    when "svg"; export_svg query
+    when "plot"; export_plot query
     else not_found
     end
   end
@@ -1877,7 +1909,7 @@ class Context
     when "/schema"
       HTML::Render.new(self, HTML::SchemaPage.new self).write res
 
-    when /^\/([0-9a-f]{16})(?:\/([qtegxd])|\.(tsv|sql|csv|json))?$/
+    when /^\/([0-9a-f]{16})(?:\/([qtegxd])|\.(tsv|sql|csv|json|svg|plot))?$/
       begin
         query = Query.new storage, $1
       rescue ex
