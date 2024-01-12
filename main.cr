@@ -245,12 +245,16 @@ class Storage
     q.close
   end
 
-  def tags(id : Int64)
+  def query_tags(id : Int64)
     @db.query_all "SELECT tag FROM queries_tags WHERE query = ?1 ORDER BY tag", id, as: String
   end
 
-  def tags
-    @db.query_all "SELECT DISTINCT tag FROM queries_tags ORDER BY tag", as: String
+  def tags(user : String? = nil)
+    @db.query_all "\
+      SELECT DISTINCT t.tag \
+        FROM queries_tags t \
+       WHERE #{ user ? "EXISTS(SELECT 1 FROM queries q WHERE q.id = t.query AND (q.visibility == 2 OR q.user = ?1))" : "?1 IS NULL" } \
+       ORDER BY tag", user, as: String
   end
 
   class Cache < IO
@@ -428,7 +432,7 @@ class Query
     @title = q[:title]
     @input = q[:sql]
     @vis = Visibility.new q[:visibility]
-    @tags = storage.tags id.to_i64
+    @tags = storage.query_tags id.to_i64
     @user_id = q[:user_id]
     @user_name = q[:user_name]
     @created = Time.unix q[:created]
@@ -1258,7 +1262,7 @@ module HTML
       page = ((params["p"]?||"1").to_i?||1).clamp(1, max_page)
       params.delete_all "p"
       io << "<h2>" << HTML.esc(title) << "</h2>"
-      if total == 0 && page == 1 && args[:visibility] == (own ? nil : 2) && !args[:search]
+      if total == 0 && page == 1 && args[:visibility] == (own || @ctx.admin? ? nil : 2) && !args[:search]
         io << "<p>"
         io << (own ? "You have no saved queries." :
                @user_name.try {|v| "#{v} has no saved queries."} || "No queries found.")
@@ -1268,9 +1272,9 @@ module HTML
       io << %{\
         <form><fieldset class="tableopts">\
           <select name="s">\
-            <option value="">Recently updated</option>\
             <option value="cd"} << (params["s"]? == "cd" ? " selected" : "") << %{>Newest</option>\
             <option value="ca"} << (params["s"]? == "ca" ? " selected" : "") << %{>Oldest</option>\
+            <option value="ud"} << (params["s"]? == "ud" ? " selected" : "") << %{>Recently updated</option>\
             <option value="ta"} << (params["s"]? == "ta" ? " selected" : "") << %{>Title</option>\
           </select>\
           <select name="g">\
@@ -1278,7 +1282,7 @@ module HTML
             <option value="0"} << (params["g"]? == "0" ? " selected" : "") << %{>No graph</option>\
             <option value="1"} << (params["g"]? == "1" ? " selected" : "") << %{>Has graph</option>\
           </select>}
-      tags = @ctx.storage.tags
+      tags = @ctx.storage.tags @ctx.admin? ? nil : @ctx.user_name
       unless tags.empty?
         io << %{<select name="t"><option value="">- tag -</option>}
         tags.each do |t|
@@ -1295,11 +1299,6 @@ module HTML
             <option value="2"} << (args[:visibility] == 2 ? " selected" : "") << %{>Public</option>\
           </select>}
       end
-      if max_page > 1
-        io << %{<select name="p">}
-        max_page.times {|i| io << %{<option value="#{i+1}"} << (i+1 == page ? " selected" : "") << ">Page #{i+1}</option>" }
-        io << %{</select>}
-      end
       io << %{
           <input type="text" name="q" placeholder="Regexp search..." value="} << HTML.esc(params["q"]?||"") << %{">\
           <button type="submit">Update</button>\
@@ -1308,6 +1307,18 @@ module HTML
         io << "<p>No queries found.</p>"
         return
       end
+
+      if max_page > 1
+        io << %{<p class="pagination">Page: }
+        max_page.times do |i|
+          n = i+1
+          params["p"] = n.to_s
+          io << %{ <strong>} << n << %{</strong>} if n == page
+          io << %{ <a href="?} << params << %{">} << n << %{</a>} if n != page
+        end
+        io << %{</p>}
+      end
+
       show_vis = own || (@ctx.admin? && args[:visibility] != 2)
       io << %{\
         <table class="stripe">\
@@ -1320,11 +1331,13 @@ module HTML
             <th>Title</th>\
           </tr></thead>\
           <tbody>"
+
       order = case params["s"]?
-              when "cd"; "q.created DESC"
-              when "ca"; "q.created"
-              when "ta"; "q.title, q.updated DESC"
-              else; "q.updated DESC"; end
+              when "ca" then "q.created"
+              when "ta" then "q.title, q.updated DESC"
+              when "ud" then "q.updated DESC"
+              else "q.created DESC"
+              end
       @ctx.storage.queries(**args, order: order, limit: per_page.to_i64, offset: ((page-1)*per_page).to_i64) do |row|
         io << "\n<tr>\
           <td>" << Time.unix(row[:created]).to_s("%F") << "</td>\
@@ -1338,7 +1351,7 @@ module HTML
         end
         io << %{<td>\
             <a href="/} << Query::Id.new(row[:id]) << %{">} << HTML.esc(row[:title]) << "</a>"
-        @ctx.storage.tags(row[:id]).each do |t|
+        @ctx.storage.query_tags(row[:id]).each do |t|
           params["t"] = t;
           io << %{<a class="tag" href="?} << params << %{">} << HTML.esc(t) << "</a>"
         end

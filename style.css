@@ -112,9 +112,13 @@ ul, ol {
     text-decoration: none;
     font-size: small;
     padding: 0 4px;
-    background: #eee;
-    border: solid 1px #aaa;
+    background: #627afbf7;
+    color: #fff;
     margin: 0 3px;
+}
+
+.browse .tag:nth-child(2) {
+    margin-left: 20px;
 }
 
 .about, .about-graph {
