@@ -147,6 +147,10 @@ gnuplot\_path
     SQLBin, HTML injection, all of which the custom `gnuplot-sqlbin` build
     attempts to protect against.
 
+broken\_check\_interval
+:   How often to check whether a query is broken, in number of seconds.
+    Defaults to 86400 (1 day), can be set to 0 to disable automatic checks.
+
 ## `[user]`
 
 SQLBin does not implement its own user management system, but instead expects

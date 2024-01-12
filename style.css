@@ -146,6 +146,13 @@ svg.icon {
     width: 1lh;
     margin: 3px 1px -4px 0;
 }
+.broken svg {
+    color: #d33;
+    height: 15px;
+    width: 15px;
+    height: 0.7lh;
+    width: 0.7lh;
+}
 .results td, .results th {
     font-size: small;
 }

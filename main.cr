@@ -38,7 +38,7 @@ class PG::Connection
 end
 
 class Conf
-  getter db : String, storage : String, bind, gnuplot_path : String?
+  getter db : String, storage : String, bind, gnuplot_path : String?, broken_check_interval : UInt32
   getter id_anon, name_anon, role_anon
   getter id_header : String?, name_header : String?, role_header : String?
   getter min_query_time : Float32, check_interval : UInt32, max_age : UInt32
@@ -51,6 +51,7 @@ class Conf
     @storage = server["storage"]? || raise "Missing 'storage' setting"
     @bind = server["bind"]? || "tcp://127.0.0.1:8000/"
     @gnuplot_path = server["gnuplot_path"]?
+    @broken_check_interval = (server["broken_check_interval"]? || "86400").to_u32? || raise "Invalid value for broken_check_interval"
 
     user = conf["user"]? || {} of String => String
     @id_anon = user["id_anon"]? || "anonymous"
@@ -151,6 +152,12 @@ class Storage
       @db.exec %{CREATE INDEX queries_tags__tag ON queries_tags (tag)}
       ver += 1
     end
+    if ver == 5
+      @db.exec "ALTER TABLE queries ADD COLUMN broken_check int"
+      @db.exec "ALTER TABLE queries ADD COLUMN broken_since int"
+      @db.exec "CREATE INDEX queres__broken_check ON queries (broken_check)"
+      ver += 1
+    end
     @db.exec "PRAGMA user_version = #{ver}"
   end
 
@@ -162,7 +169,7 @@ class Storage
     @db.scalar("SELECT name FROM users WHERE id = ?", id).as(String)
   end
 
-  def save_query(query, user_id, user_name, is_admin)
+  def save_query(query, broken, user_id, user_name, is_admin)
     @db.transaction do |trans|
       db = trans.connection
       db.exec "INSERT INTO users (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING", user_id, user_name
@@ -174,16 +181,18 @@ class Storage
       # each other's queries, this code still allows someone to save a query
       # with a chosen, non-random, ID. Not really a problem, I guess?
       id = db.scalar(%{\
-        INSERT INTO queries (id, visibility, user, title,                                     sql, graph, copy, params) \
-                     VALUES (?1, ?2,         ?3,   coalesce(nullif(?4, ''), 'Unnamed query'), ?5,  ?6,    ?7,   ?8) \
+        INSERT INTO queries (id, visibility, user, title,                                     sql, graph, copy, params, broken_check, broken_since) \
+                     VALUES (?1, ?2,         ?3,   coalesce(nullif(?4, ''), 'Unnamed query'), ?5,  ?6,    ?7,   ?8,     unixepoch('now'), #{ broken ? "unixepoch('now')" : "NULL" }) \
         ON CONFLICT (id) DO UPDATE SET \
           updated = unixepoch('now'), \
           visibility = ?2, \
           title = coalesce(nullif(?4, ''), title), \
           sql = ?5, \
           graph = ?6, \
-          params = ?8
-        #{ is_admin ? "" : "WHERE user = ?3" }
+          params = ?8, \
+          broken_check = unixepoch('now'), \
+          broken_since = #{ broken ? "COALESCE(broken_since, unixepoch('now'))" : "NULL" } \
+        #{ is_admin ? "" : "WHERE user = ?3" } \
         RETURNING id\
       }, id, query.vis.value, user_id, query.title, query.input, params["plot"]? ? 1 : 0, copy == id ? nil : copy, params.to_s).as(Int64)
 
@@ -238,9 +247,9 @@ class Storage
   end
 
   def queries(**args, &)
-    q = internal_queries "q.id, q.visibility, q.title, q.graph, q.created, q.updated, q.user, u.name", **args
+    q = internal_queries "q.id, q.visibility, q.title, q.graph, q.created, q.updated, q.broken_since, q.user, u.name", **args
     q.each do
-      yield q.read id: Int64, visibility: Int32, title: String, graph: Int64, created: Int64, updated: Int64, user_id: String, user_name: String
+      yield q.read id: Int64, visibility: Int32, title: String, graph: Int64, created: Int64, updated: Int64, broken_since: Int64?, user_id: String, user_name: String
     end
     q.close
   end
@@ -379,6 +388,33 @@ class Storage
     end
     puts "[cache] Cleaned up #{num} files and #{size} bytes in #{(Time.monotonic-t1).total_seconds} seconds"
   end
+
+  # Returns an {Int,String} for the next query to check (id,sql).
+  # Sleeps if there's nothing (yet) to check.
+  def next_broken(check_interval)
+    loop do
+      begin
+        id, sql, last_check = @db.query_one "SELECT id, sql, broken_check FROM queries ORDER BY broken_check LIMIT 1", as: {Int64, String, Int64?}
+      rescue
+        # No rows -> empty database. Newly saved queries are already checked,
+        # so we won't have to check again for at least check_interval.
+        sleep check_interval
+        next
+      end
+      return {id,sql} unless last_check
+      now = Time.utc.to_unix
+      return {id,sql} if last_check + check_interval < now
+      sleep(((last_check + check_interval) - now).clamp(1, check_interval))
+    end
+  end
+
+  def save_broken(id, broken)
+    @db.exec "\
+      UPDATE queries \
+         SET broken_check = unixepoch('now') \
+           , broken_since = #{ broken ? "COALESCE(broken_since, unixepoch('now'))" : "NULL"} \
+       WHERE id = ?1", id
+  end
 end
 
 storage = Storage.new config.storage
@@ -478,7 +514,7 @@ class Query
   end
 
   def save(ctx)
-    Id.new ctx.storage.save_query self, ctx.user_id, ctx.user_name, ctx.admin?
+    Id.new ctx.storage.save_query self, broken?(ctx.db), ctx.user_id, ctx.user_name, ctx.admin?
   end
 
   class Results
@@ -711,6 +747,19 @@ class Query
     end
   end
 
+  def self.check_broken(db, sql)
+    begin
+      db.exec("EXPLAIN #{sql}")
+    rescue
+      return true
+    end
+    false
+  end
+
+  def broken?(db)
+    Query.check_broken db, sql
+  end
+
   private def plot_val(val, io)
     if val == nil
       io << %{""}
@@ -815,6 +864,7 @@ module HTML
   enum Icon
     ArrowRightCircle
     CircleEqual
+    CircleOff
     KeyRound
     LineChart
     Search
@@ -824,6 +874,7 @@ module HTML
       io << %{<svg xmlns="http://www.w3.org/2000/svg" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">}
       io << case self
       in ArrowRightCircle then %{<circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="m12 16 4-4-4-4"/>}
+      in CircleOff then %{<path d="m2 2 20 20"/><path d="M8.35 2.69A10 10 0 0 1 21.3 15.65"/><path d="M19.08 19.08A10 10 0 1 1 4.92 4.92"/>}
       in CircleEqual then %{<path d="M7 10h10"/><path d="M7 14h10"/><circle cx="12" cy="12" r="10"/>}
       in KeyRound then %{<path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5"/>}
       in LineChart then %{<path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/>}
@@ -1345,12 +1396,16 @@ module HTML
           <td>" << Time.unix(row[:updated]).to_s("%F") << "</td>"
         io << "<td>" << Query::Visibility.new(row[:visibility]) << "</td>" if show_vis
         io << %{<td><a href="/~} << row[:user_id] << %{">} << row[:user_name] << %{</a></td>} if !@user_id
-        if row[:graph] != 0
-          io << %{<td class="icons"><a title="Graph" href="/} << Query::Id.new(row[:id]) << %{/g">} << HTML::Icon::LineChart << "</a></td>"
-        else
-          io << "<td></td>"
+        io << %{<td class="icons">}
+        if row[:broken_since]
+          io << %{<span class="broken" title="Broken since } <<
+            Time.unix(row[:broken_since].not_nil!).to_s("%Y-%m-%d") << %{">} <<
+            HTML::Icon::CircleOff << "</span>"
         end
-        io << %{<td>\
+        if row[:graph] != 0
+          io << %{<a title="Graph" href="/} << Query::Id.new(row[:id]) << %{/g">} << HTML::Icon::LineChart << "</a>"
+        end
+        io << %{</td><td>\
             <a href="/} << Query::Id.new(row[:id]) << %{">} << HTML.esc(row[:title]) << "</a>"
         @ctx.storage.query_tags(row[:id]).each do |t|
           params["t"] = t;
@@ -2032,6 +2087,15 @@ spawn do
     sleep config.check_interval
   end
 end
+
+spawn do
+  loop do
+    sleep 1
+    id, sql = storage.next_broken config.broken_check_interval
+    broken = Query.check_broken db, sql
+    storage.save_broken id, broken
+  end
+end if config.broken_check_interval > 0
 
 server.bind config.bind
 server.each_address {|a| puts "Listening on #{a}"}
