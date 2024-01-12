@@ -1769,13 +1769,6 @@ class Context
     Digest::SHA256.new.update(storage.xsrf_secret).update((Time.utc - offset).to_s("%F")).update(@user_id).hexfinal[0..31]
   end
 
-  # Verifies "xsrf" token in the form params, returns false if it failed
-  private def xsrf_verify
-    token = @req.form_params["xsrf"]? || ""
-    return true if token == xsrf_token || token == xsrf_token(1.days) || token == xsrf_token(2.days)
-    forbidden "Session expired, please reload the previous page and try again"
-  end
-
   def forbidden(message)
     res.status = HTTP::Status::FORBIDDEN
     res.content_type = "text/plain"
@@ -1955,7 +1948,11 @@ class Context
   end
 
   def handle_post
-    xsrf_verify # All POST requests must have an "xsrf" form parameter
+    # All POST requests must have an "xsrf" form parameter
+    token = req.form_params["xsrf"]? || ""
+    unless token == xsrf_token || token == xsrf_token(1.days) || token == xsrf_token(2.days)
+      return forbidden "Session expired, please reload the previous page and try again"
+    end
 
     case req.path
     when "/"
