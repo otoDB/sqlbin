@@ -87,11 +87,13 @@ button, input[type=text], textarea, select {
 
 .graph-form {
     display: flex;
-    align-items: flex-end;
 }
 .graph-form > div:first-child {
     flex: 0;
     padding: 0 5px 0 10px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
 }
 .graph-form > div:last-child {
     flex: 1;
@@ -201,10 +203,10 @@ textarea, .edit-p {
     padding: 2px 5px;
 }
 #plotedit, #plotedit textarea, #plotedit .edit-p {
-    height: 170px;
+    height: 230px;
 }
 #sqledit, #sqledit textarea, #sqledit .edit-p {
-    height: 200px;
+    height: 300px;
 }
 .edit-d {
     position: relative;

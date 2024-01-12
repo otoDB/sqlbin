@@ -993,15 +993,16 @@ module HTML
       io << %{\
         <fieldset class="graph-form">\
           <div>\
-          <a tabindex="4" href="/about-graph" target="_blank">Help</a><br>\
-          <br>\
-          <label>Width<br>\
-          <input tabindex="2" type="text" name="gw" value="} << @query.gw << %{">\
-          </label>\
-          <label>Height<br>\
-          <input tabindex="2" type="text" name="gh" value="} << @query.gh << %{">\
-          </label>\
-          <button tabindex="2" type="submit" name="tab" value="g">Update</button>\
+            <a tabindex="4" href="/about-graph" target="_blank">Help</a>\
+            <div>\
+              <label>Width<br>\
+              <input tabindex="2" type="text" name="gw" value="} << @query.gw << %{">\
+              </label>\
+              <label>Height<br>\
+              <input tabindex="2" type="text" name="gh" value="} << @query.gh << %{">\
+              </label>\
+              <button tabindex="2" type="submit" name="tab" value="g">Update</button>\
+            </div>\
           </div>\
           <div id="plotedit">\
             <textarea tabindex="1" spellcheck="false" placeholder="Gnuplot script goes here" rows="10" name="plot">} << HTML.esc(@query.plot) << %{</textarea>\
