@@ -1513,6 +1513,7 @@ module HTML
        commands:
       </p>
       <pre>
+       set xdata time
        set timefmt "%Y-%m-%d"
        # Optional, but more useful than the default
        set format x "%Y-%m-%d"
