@@ -1272,7 +1272,7 @@ module HTML
         end
         io << "</nav>"
       end
-      if @query.sql == ""
+      if @query.sql == "" && !tab.in?(QuerySQL, QueryDelete)
         io << "<p><em>Empty query.<em></p>"
       else
         io << tab_obj
