@@ -78,6 +78,9 @@ response can set the `X-USER-ID`, `X-USER-NAME` and `X-USER-ROLE` headers. If
 these headers are not set, the default anonymous credentials are used instead.
 
 ```sh
+# SQLBin passes state around in the URI, increasing the maximum request header size is recommended.
+large_client_header_buffers 1 128k;
+
 # Proxy this request to another endpoint to fetch user credentials.
 # FastCGI or other handlers can also be used instead.
 location = /auth-request-for-sqlbin {

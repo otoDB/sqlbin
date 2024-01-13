@@ -2095,6 +2095,8 @@ spawn do
   end
 end if config.broken_check_interval > 0
 
+server.max_headers_size = 262_144 # 256k
+server.max_request_line_size = 262_144
 server.bind config.bind
 server.each_address {|a| puts "Listening on #{a}"}
 server.listen
