@@ -530,17 +530,17 @@ class Query
     #     i32    type oid
     #     i32    name size
     #     bytes  name
+    #     i32    typname size
+    #     bytes  typname
     #   for each row:
     #     for each column:
     #       i32    value size (-1 for NULL)
     #       bytes  value
-    #
-    # TODO: type name should really be cached as well, given that the list of types in the DB is dynamic.
 
     ENDIAN = IO::ByteFormat::LittleEndian
 
     def initialize(sql : String, @max_rows : UInt32, @min_query_time : Float32, @conn : PG::Connection, @cache : Storage::Cache, pgtypes : PGTypes)
-      @columns = cached? ? cache_query pgtypes : db_query pgtypes, sql
+      @columns = cached? ? cache_query : db_query pgtypes, sql
       @row = 0
       @numcols = 0_i16
     end
@@ -601,7 +601,10 @@ class Query
         @cache.write_bytes c.type_oid, ENDIAN
         @cache.write_bytes c.name.size, ENDIAN
         @cache.write c.name.to_slice
-        Column.new c.name, c.type_oid, pgtypes[c.type_oid]
+        typname = pgtypes[c.type_oid]
+        @cache.write_bytes typname.size, ENDIAN
+        @cache.write typname.to_slice
+        Column.new c.name, c.type_oid, typname
       end
     rescue ex
       @cache.cancel
@@ -609,13 +612,15 @@ class Query
       raise ex
     end
 
-    private def cache_query(pgtypes)
+    private def cache_query()
       size = @cache.read_bytes Int32, ENDIAN
       Array.new(size) do
         oid = @cache.read_bytes Int32, ENDIAN
         nsize = @cache.read_bytes Int32, ENDIAN
         name = @cache.read_string nsize
-        Column.new name, oid, pgtypes[oid]
+        typsize = @cache.read_bytes Int32, ENDIAN
+        typname = @cache.read_string typsize
+        Column.new name, oid, typname
       end
     end
 
@@ -720,7 +725,7 @@ class Query
       ctx.config.max_plot_rows,
       ctx.config.max_export_rows
     }.reduce {|acc, v| acc > v ? acc : v}
-    Results.new input, cache_rows, ctx.config.min_query_time, ctx.db, ctx.storage.cache("sql:#{input}"), ctx.pgtypes
+    Results.new input, cache_rows, ctx.config.min_query_time, ctx.db, ctx.storage.cache("sql2:#{input}"), ctx.pgtypes
   end
 
   def internal_explain(db)
