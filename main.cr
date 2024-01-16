@@ -906,12 +906,15 @@ module HTML
     end
   end
 
-  struct QuerySQL
+  struct QueryInfo
     def initialize(@ctx : Context, @query : Query); end
     def self.id; 'q'; end
-    def self.label; "SQL"; end
+    def self.label; "Info"; end
     def to_s(io)
-      io << %{<pre><code class="language-sql">} << HTML.esc(@query.input) << %{</code></pre>}
+      io << %{<h3>SQL</h3><pre><code class="language-sql">} << HTML.esc(@query.input) << %{</code></pre>}
+      unless @query.plot.empty?
+        io << %{<h3>Gnuplot commands</h3><pre><code class="language-gnuplot">} << HTML.esc(@query.plot) << %{</code></pre>}
+      end
     end
   end
 
@@ -1181,7 +1184,7 @@ module HTML
     def title; @query.id ? @query.title : @query.save ? "Edit query" : @query.copy ? "Copy query" : "New query" end
     def to_s(io)
       tabs = @query.id ?
-        [QueryTable, QueryGraph, QuerySQL, QueryExplain, QueryExport, QueryDelete] :
+        [QueryTable, QueryGraph, QueryInfo, QueryExplain, QueryExport, QueryDelete] :
         [QueryTable, QueryGraph, QueryExplain, QueryExport, QuerySave]
       tab = tabs.find(QueryTable) {|t| t.id == @ctx.query_params["tab"]?.try(&.[0]?) }
       tab_obj = tab.new @ctx, @query
@@ -1243,14 +1246,14 @@ module HTML
         end
         io << "</nav>"
       end
-      if @query.sql == "" && !tab.in?(QuerySQL, QueryDelete)
+      if @query.sql == "" && !tab.in?(QueryInfo, QueryDelete)
         io << "<p><em>Empty query.<em></p>"
       else
         io << tab_obj
       end
       io << %{<input type="hidden" name="copy" value="} << @query.copy.not_nil! << %{">} if @query.copy
       io << "</form>" if qid == nil
-      io << %{<script defer src="} << JS_PATH << %{"></script>} if qid == nil || tab == QuerySQL
+      io << %{<script defer src="} << JS_PATH << %{"></script>} if qid == nil || tab == QueryInfo
     end
   end
 
