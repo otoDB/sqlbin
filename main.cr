@@ -1181,7 +1181,10 @@ module HTML
   struct QueryPage
     def initialize(@ctx : Context, @query : Query); end
     def html_class; "query" end
-    def title; @query.id ? @query.title : @query.save ? "Edit query" : @query.copy ? "Copy query" : "New query" end
+    def title
+      qt = @query.title.empty? ? "query" : @query.title
+      @query.id ? qt : @query.save ? "Edit #{qt}" : @query.copy ? "Copy #{qt}" : "New query"
+    end
     def to_s(io)
       tabs = @query.id ?
         [QueryTable, QueryGraph, QueryInfo, QueryExplain, QueryExport, QueryDelete] :
@@ -1224,6 +1227,8 @@ module HTML
         io << %{<button type="submit" name="save" value="} << @query.id << %{">Edit</button>} if @ctx.user_id == @query.user_id || @ctx.admin?
         io << "</form></div></nav>"
       else
+        orig_id = @query.title.empty? ? nil : @query.copy || @query.save
+        io << %{<p>} << (@query.copy ? "Copying" : "Editing") << %{: <a href="/} << orig_id << %{">} << HTML.esc(@query.title) << %{</a></p>} if orig_id
         io << %{\
         <form>\
           <div id="sqledit">\
