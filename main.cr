@@ -75,15 +75,6 @@ class Conf
   end
 end
 
-begin
-  config = Conf.new config_path
-rescue ex
-  puts "Error reading configuration from '#{config_path}': #{ex.message}"
-  exit 1
-end
-
-db = DB.open config.db
-
 class Storage
   @db : DB::Database
   getter xsrf_secret : Bytes
@@ -417,8 +408,18 @@ class Storage
   end
 end
 
-storage = Storage.new config.storage
+class PGTypes
+  @type_names = Hash(Int32, String).new
 
+  def initialize(@db : DB::Database)
+  end
+
+  def [](oid : Int32) String
+    @type_names.put_if_absent(oid) do
+      @db.scalar("SELECT typname FROM pg_catalog.pg_type WHERE oid = $1", oid).as(String)
+    end
+  end
+end
 
 class Query
   getter input, title, vis, tags : Array(String), save : Id?
@@ -521,7 +522,7 @@ class Query
     getter columns : Array(Column)
     getter row : UInt32
 
-    record Column, name : String, oid : Int32
+    record Column, name : String, oid : Int32, typname : String
 
     # Cache format:
     #   i32  number of columns
@@ -533,11 +534,13 @@ class Query
     #     for each column:
     #       i32    value size (-1 for NULL)
     #       bytes  value
+    #
+    # TODO: type name should really be cached as well, given that the list of types in the DB is dynamic.
 
     ENDIAN = IO::ByteFormat::LittleEndian
 
-    def initialize(sql : String, @max_rows : UInt32, @min_query_time : Float32, @conn : PG::Connection, @cache : Storage::Cache)
-      @columns = cached? ? cache_query : db_query sql
+    def initialize(sql : String, @max_rows : UInt32, @min_query_time : Float32, @conn : PG::Connection, @cache : Storage::Cache, pgtypes : PGTypes)
+      @columns = cached? ? cache_query pgtypes : db_query pgtypes, sql
       @row = 0
       @numcols = 0_i16
     end
@@ -556,7 +559,7 @@ class Query
     end
 
     # Based on PG::Statement.perform_query
-    private def db_query(sql)
+    private def db_query(pgtypes, sql)
       @t1 = Time.monotonic
       conn = @conn.conn
       conn.send_parse_message sql
@@ -598,7 +601,7 @@ class Query
         @cache.write_bytes c.type_oid, ENDIAN
         @cache.write_bytes c.name.size, ENDIAN
         @cache.write c.name.to_slice
-        Column.new c.name, c.type_oid
+        Column.new c.name, c.type_oid, pgtypes[c.type_oid]
       end
     rescue ex
       @cache.cancel
@@ -606,13 +609,13 @@ class Query
       raise ex
     end
 
-    private def cache_query
+    private def cache_query(pgtypes)
       size = @cache.read_bytes Int32, ENDIAN
       Array.new(size) do
         oid = @cache.read_bytes Int32, ENDIAN
         nsize = @cache.read_bytes Int32, ENDIAN
         name = @cache.read_string nsize
-        Column.new name, oid
+        Column.new name, oid, pgtypes[oid]
       end
     end
 
@@ -717,7 +720,7 @@ class Query
       ctx.config.max_plot_rows,
       ctx.config.max_export_rows
     }.reduce {|acc, v| acc > v ? acc : v}
-    Results.new input, cache_rows, ctx.config.min_query_time, ctx.db, ctx.storage.cache "sql:#{input}"
+    Results.new input, cache_rows, ctx.config.min_query_time, ctx.db, ctx.storage.cache("sql:#{input}"), ctx.pgtypes
   end
 
   def internal_explain(db)
@@ -798,42 +801,6 @@ class Query
     end
     io << "EOD" << eod << "\n"
     io << self.plot
-  end
-
-  @@type_names = Hash(Int32, String).new
-  @@type_oids = TypeOids.new
-
-  # For fast OID lookup of specific types
-  class TypeOids
-    INTERESTING_TYPES = [
-      int2, int4, int8, oid,
-      numeric, float4, float8,
-      json, jsonb,
-      vndbid
-    ]
-    {% for t in INTERESTING_TYPES %}
-      # Type 1 is not assigned, so that seems like a faster choice than nil and
-      # a safer choice than 0.
-      property {{ t }} : Int32 = 1
-    {% end %}
-  end
-
-  def self.type(oid : Int32) String?
-    @@type_names[oid]?
-  end
-
-  def self.oids : TypeOids
-    @@type_oids
-  end
-
-  def self.fetch_types(db)
-    db.query_all("SELECT oid::int, typname FROM pg_catalog.pg_type") do |r|
-      k, v = r.read Int32, String
-      @@type_names[k] = v
-      {% for t in TypeOids::INTERESTING_TYPES %}
-        @@type_oids.{{ t }} = k if v == {{ t.stringify }}
-      {% end %}
-    end
   end
 end
 
@@ -949,9 +916,8 @@ module HTML
     def self.label; "Table"; end
 
     def column_attr(c, io)
-      o = Query.oids
-      case c.oid
-      when o.int2, o.int4, o.int8, o.oid, o.numeric
+      case c.typname
+      when "int2", "int4", "int8", "oid", "numeric"
         # Excluding floats, as their unpredictable precision often renders right-alignment useless.
         io << %{ class="int"}
       end
@@ -964,7 +930,7 @@ module HTML
 
       if !v
         io << "<em>null</em>"
-      elsif c.oid == Query.oids.vndbid
+      elsif c.typname == "vndbid"
         io << %{<a href="https://vndb.org/} << HTML.esc(v) << %{">} << HTML.esc(v) << %{</a></td>}
       elsif v =~ /^https?:\/\/[^\s]+$/
         io << %{<a href="} << HTML.esc(v) << %{">} << HTML.esc(v) << %{</a>}
@@ -1727,7 +1693,7 @@ end
 
 
 class Context
-  getter config, db, storage, req, res
+  getter config, db, pgtypes, storage, req, res
   getter user_id : String, user_name : String, user_role : Role
 
   enum Role
@@ -1746,6 +1712,7 @@ class Context
   def initialize(
       @config : Conf,
       @db : PG::Connection,
+      @pgtypes : PGTypes,
       @storage : Storage,
       @req : HTTP::Request,
       @res : HTTP::Server::Response)
@@ -1856,7 +1823,7 @@ class Context
     export_helper(query, "application/sql", "sql") do |io, results|
       io << "CREATE TABLE sqlbin_import (\n"
       results.columns.each_with_index do |c, i|
-        io << "  " << PG::EscapeHelper.escape_identifier(c.name) << " " << (Query.type(c.oid)||"text")
+        io << "  " << PG::EscapeHelper.escape_identifier(c.name) << " " << c.typname
         io << ',' if i + 1 < results.columns.size
         io << '\n'
       end
@@ -1884,7 +1851,6 @@ class Context
   def export_json(query)
     export_helper(query, "application/json", "json") do |io, results|
       io << "["
-      o = Query.oids
       while results.row < self.config.max_export_rows && results.next
         io << ',' if results.row > 1
         io << "\n{"
@@ -1898,10 +1864,10 @@ class Context
             next
           end
           # TODO: Arrays? Not super easy to implement, people can always convert to a json type instead.
-          case c.oid
-          when o.json, o.jsonb, o.int2, o.int4, o.int8, o.oid
+          case c.typname
+          when "json", "jsonb", "int2", "int4", "int8", "oid"
             io << val
-          when o.float4, o.float8, o.numeric
+          when "float4", "float8", "numeric"
             # Postgres support these special values but JSON doesn't, format these as string instead.
             # I *think* all other values are already formatted correctly.
             case val
@@ -2029,6 +1995,18 @@ class Context
   end
 end
 
+begin
+  config = Conf.new config_path
+rescue ex
+  puts "Error reading configuration from '#{config_path}': #{ex.message}"
+  exit 1
+end
+
+db = DB.open config.db
+
+pgtypes = PGTypes.new db
+storage = Storage.new config.storage
+
 server = HTTP::Server.new do |context|
   req, res = context.request, context.response
   STDERR.puts "[#{Time.local}] #{req.remote_address} #{req.method} #{req.path}"
@@ -2058,7 +2036,7 @@ server = HTTP::Server.new do |context|
   end
 
   db.using_connection do |conn|
-    ctx = Context.new config, conn.as(PG::Connection), storage, req, res
+    ctx = Context.new config, conn.as(PG::Connection), pgtypes, storage, req, res
     case req.method
     when "POST"
       ctx.handle_post
@@ -2070,12 +2048,6 @@ server = HTTP::Server.new do |context|
       res << "405 Method Not Allowed"
     end
   end
-end
-
-Query.fetch_types db
-spawn do
-  sleep 1.hour
-  Query.fetch_types db
 end
 
 spawn do
