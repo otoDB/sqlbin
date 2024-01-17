@@ -1887,6 +1887,8 @@ class Context
             when "NaN", "Infinity", "-Infinity" then val.to_json io
             else io << val
             end
+          when "bool"
+            io << (val == "t" ? "true" : "false")
           else
             val.to_json io
           end
