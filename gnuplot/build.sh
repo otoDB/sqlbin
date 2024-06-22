@@ -7,16 +7,26 @@ GNUPLOT_DIR=gnuplot-$GNUPLOT_VERSION
 GNUPLOT_ARCHIVE=$GNUPLOT_DIR.tar.gz
 GNUPLOT_DOWNLOAD=https://downloads.sourceforge.net/project/gnuplot/gnuplot/$GNUPLOT_VERSION/$GNUPLOT_ARCHIVE
 
+SRCPATH=$1
+
 set -ex
 
-[ -e "$GNUPLOT_ARCHIVE" ] || curl -L "$GNUPLOT_DOWNLOAD" -o "$GNUPLOT_ARCHIVE"
-rm -rf gnuplot-sqlbin "$GNUPLOT_DIR"
+rm -rf gnuplot-sqlbin "$GNUPLOT_DIR" gnuplot-src
 
-tar -xzf "$GNUPLOT_ARCHIVE"
+if [ -n "$SRCPATH" ]
+then
+    rsync -av "$SRCPATH" gnuplot-src/
+    cd gnuplot-src/
+    ./prepare
+else
+    [ -e "$GNUPLOT_ARCHIVE" ] || curl -L "$GNUPLOT_DOWNLOAD" -o "$GNUPLOT_ARCHIVE"
+    tar -xzf "$GNUPLOT_ARCHIVE"
 
-cd "$GNUPLOT_DIR"
-cat ../*.patch | patch -tp1
-autoreconf -fi
+    cd "$GNUPLOT_DIR"
+    cat ../*.patch | patch -tp1
+    autoreconf -fi
+fi
+
 ./configure --disable-plugins\
     --disable-history-file\
     --disable-wxwidgets\

@@ -1,4 +1,4 @@
-From 69d88870f357b3f628c3ad1b09b0f95af945c56a Mon Sep 17 00:00:00 2001
+From 94f401719c66fe160af1649e64cfc44c13bd1420 Mon Sep 17 00:00:00 2001
 From: Yorhel <git@yorhel.nl>
 Date: Wed, 3 Jan 2024 14:33:46 +0100
 Subject: [PATCH 4/4] Add restrictive seccomp filters
@@ -7,8 +7,8 @@ This pretty much cripples gnuplot for anything that isn't
 non-interactive plotting through stdio.
 ---
  configure.ac |  5 +++++
- src/plot.c   | 43 +++++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 48 insertions(+)
+ src/plot.c   | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+)
 
 diff --git a/configure.ac b/configure.ac
 index 547499d51..5325c4574 100644
@@ -27,10 +27,10 @@ index 547499d51..5325c4574 100644
  AM_CONDITIONAL(HAVE_LRELEASE, test "${LRELEASE}" != no)
  
 diff --git a/src/plot.c b/src/plot.c
-index 146696be8..42ae4b884 100644
+index 146696be8..3fc51cca6 100644
 --- a/src/plot.c
 +++ b/src/plot.c
-@@ -206,6 +206,44 @@ bail_to_command_line()
+@@ -206,6 +206,45 @@ bail_to_command_line()
  	LONGJMP(command_line_env, TRUE);
  }
  
@@ -59,6 +59,7 @@ index 146696be8..42ae4b884 100644
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(read), 1, SCMP_A0(SCMP_CMP_EQ, 0))) goto err;
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(write), 1, SCMP_A0(SCMP_CMP_EQ, 1))) goto err;
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(write), 1, SCMP_A0(SCMP_CMP_EQ, 2))) goto err;
++    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(fstat), 1, SCMP_A0(SCMP_CMP_EQ, 1))) goto err;
 +    if (seccomp_rule_add(ctx, SCMP_ACT_ALLOW, SCMP_SYS(newfstatat), 2,
 +        SCMP_A0(SCMP_CMP_EQ, 1),
 +        SCMP_A3(SCMP_CMP_EQ, AT_EMPTY_PATH)
@@ -75,7 +76,7 @@ index 146696be8..42ae4b884 100644
  #if defined(_WIN32)
  int
  gnu_main(int argc_orig, char **argv)
-@@ -596,6 +634,11 @@ main(int argc_orig, char **argv)
+@@ -596,6 +635,11 @@ main(int argc_orig, char **argv)
  	}
      }
  
@@ -88,5 +89,5 @@ index 146696be8..42ae4b884 100644
      while (--argc > 0) {
  	    ++argv;
 -- 
-2.41.0
+2.44.2
 
