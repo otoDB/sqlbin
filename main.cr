@@ -1575,21 +1575,18 @@ module HTML
       even = false;
 
       @ctx.db.query_each(%{\
-        SELECT a.attnum, a.attname, t.typname, a.atttypmod, a.attnotnull, col_description($1, a.attnum) \
+        SELECT a.attnum, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, col_description($1, a.attnum) \
           FROM pg_catalog.pg_attribute a \
-          JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
          WHERE NOT a.attisdropped \
            AND a.attnum > 0 \
            AND a.attrelid = $1 \
          ORDER BY a.attnum \
       }, oid) do |rs|
-        num, col, type, mod, notnull, comment = rs.read(Int16, String, String, Int32, Bool, String?)
+        num, col, type, notnull, comment = rs.read(Int16, String, String, Bool, String?)
         io << %{\n  <tr class="attr} << (even ? " even" : "") << %{">\
           <td></td>\
           <td>} << col << %{</td>\
-          <td>} << (type[0] == '_' ? "#{type[1..]}[]" : type) <<
-                   (type == "varchar" && mod != -1 ? "(#{mod-4})" : "") <<
-                   (notnull ? "" : %{<strong title="can be null">?</strong>}) << %{</td>\
+          <td>} << type << (notnull ? "" : %{<strong title="can be null">?</strong>}) << %{</td>\
           <td>}
         even = !even
 
