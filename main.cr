@@ -389,13 +389,13 @@ class Storage
       rescue
         # No rows -> empty database. Newly saved queries are already checked,
         # so we won't have to check again for at least check_interval.
-        sleep check_interval
+        sleep check_interval.second
         next
       end
       return {id,sql} unless last_check
       now = Time.utc.to_unix
       return {id,sql} if last_check + check_interval < now
-      sleep(((last_check + check_interval) - now).clamp(1, check_interval))
+      sleep ((last_check + check_interval) - now).clamp(1, check_interval).second
     end
   end
 
@@ -2069,13 +2069,13 @@ spawn do
   sleep 1.minute
   loop do
     storage.cache_cleanup config.max_age.seconds
-    sleep config.check_interval
+    sleep config.check_interval.second
   end
 end
 
 spawn do
   loop do
-    sleep 1
+    sleep 1.second
     id, sql = storage.next_broken config.broken_check_interval
     broken = Query.check_broken db, sql
     storage.save_broken id, broken
