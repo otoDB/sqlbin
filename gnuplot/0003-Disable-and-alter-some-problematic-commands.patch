@@ -1,4 +1,4 @@
-From 366d3569c11ed73315f821384241417295e82c1e Mon Sep 17 00:00:00 2001
+From 96589390452cbc6d1176484ee72d45c4734ec658 Mon Sep 17 00:00:00 2001
 From: Yorhel <git@yorhel.nl>
 Date: Wed, 3 Jan 2024 12:52:56 +0100
 Subject: [PATCH 3/4] Disable and alter some problematic commands
@@ -21,10 +21,10 @@ misuse from malicious users. It tries to do the following:
  5 files changed, 26 insertions(+), 22 deletions(-)
 
 diff --git a/configure.ac b/configure.ac
-index e9685f3af..547499d51 100644
+index 18a494755..2042b97d7 100644
 --- a/configure.ac
 +++ b/configure.ac
-@@ -324,9 +324,9 @@ AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <setjmp.h>]], [[jmp_buf env; sigsetjm
+@@ -332,9 +332,9 @@ AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <setjmp.h>]], [[jmp_buf env; sigsetjm
     AC_DEFINE(HAVE_SIGSETJMP,1,
               [ Define if we have sigsetjmp(). ])],[AC_MSG_RESULT(no)])
  
@@ -38,10 +38,10 @@ index e9685f3af..547499d51 100644
  AC_MSG_CHECKING(if malloc(0) returns 0)
  AC_RUN_IFELSE([AC_LANG_PROGRAM([[#ifdef HAVE_STDLIB_H
 diff --git a/src/command.c b/src/command.c
-index dc7a2eb72..389bbaa2b 100644
+index ef46040ec..e2419077f 100644
 --- a/src/command.c
 +++ b/src/command.c
-@@ -2187,8 +2187,8 @@ print_set_output(char *name, TBOOLEAN datablock, TBOOLEAN append_p)
+@@ -2278,8 +2278,8 @@ print_set_output(char *name, TBOOLEAN datablock, TBOOLEAN append_p)
  	return;
      }
  
@@ -53,10 +53,10 @@ index dc7a2eb72..389bbaa2b 100644
      }
  
 diff --git a/src/eval.c b/src/eval.c
-index 077c49efd..92d836836 100644
+index 142d7d859..b81f7376a 100644
 --- a/src/eval.c
 +++ b/src/eval.c
-@@ -1152,13 +1152,13 @@ update_gpval_variables(int context)
+@@ -1175,13 +1175,13 @@ update_gpval_variables(int context)
      /* GPVAL_PWD is unreliable.  If the current directory becomes invalid,
       * GPVAL_PWD does not reflect this.  If this matters, the user can
       * instead do something like    MY_PWD = "`pwd`"
@@ -72,7 +72,7 @@ index 077c49efd..92d836836 100644
  
      if (context == 6) {
  	fill_gpval_integer("GPVAL_TERM_WINDOWID", current_x11_windowid);
-@@ -1175,6 +1175,7 @@ update_gpval_variables(int context)
+@@ -1198,6 +1198,7 @@ update_gpval_variables(int context)
  void
  fill_gpval_sysinfo()
  {
@@ -81,10 +81,10 @@ index 077c49efd..92d836836 100644
  #ifdef HAVE_UNAME
      struct utsname uts;
 diff --git a/src/plot.c b/src/plot.c
-index 09cadaa0c..146696be8 100644
+index 4f0d97c29..9fd04c695 100644
 --- a/src/plot.c
 +++ b/src/plot.c
-@@ -877,6 +877,8 @@ gp_expand_tilde(char **pathp)
+@@ -901,6 +901,8 @@ gp_expand_tilde(char **pathp)
  {
      if (!*pathp)
  	int_error(NO_CARET, "Cannot expand empty path");
@@ -93,7 +93,7 @@ index 09cadaa0c..146696be8 100644
  
      if ((*pathp)[0] == '~' && (*pathp)[1] == DIRSEP1) {
  	if (user_homedir) {
-@@ -1062,8 +1064,9 @@ wrapper_for_write_history()
+@@ -1086,8 +1088,9 @@ wrapper_for_write_history()
  void
  restrict_popen()
  {
@@ -106,10 +106,10 @@ index 09cadaa0c..146696be8 100644
  
  
 diff --git a/src/tables.c b/src/tables.c
-index 4877fe5f6..f0d71c6fd 100644
+index 14801f25a..e83c5a464 100644
 --- a/src/tables.c
 +++ b/src/tables.c
-@@ -56,9 +56,9 @@ const struct gen_ftable command_ftbl[] =
+@@ -55,9 +55,9 @@ const struct gen_ftable command_ftbl[] =
  #endif
      { "array", array_command },
      { "break", break_command },
@@ -122,7 +122,7 @@ index 4877fe5f6..f0d71c6fd 100644
      { "continue", continue_command },
      { "do", do_command },
      { "eval$uate", eval_command },
-@@ -67,17 +67,17 @@ const struct gen_ftable command_ftbl[] =
+@@ -66,17 +66,17 @@ const struct gen_ftable command_ftbl[] =
      { "function", functionblock_command },
      { "h$elp", help_command },
      { "?", help_command },
@@ -144,8 +144,8 @@ index 4877fe5f6..f0d71c6fd 100644
 +    //{ "pwd", pwd_command },
      { "q$uit", exit_command },
      { "ref$resh", refresh_command },
-     { "remulti$plot", replay_multiplot },
-@@ -85,19 +85,19 @@ const struct gen_ftable command_ftbl[] =
+     { "remulti$plot", remultiplot_command },
+@@ -84,19 +84,19 @@ const struct gen_ftable command_ftbl[] =
      { "reread", reread_command },
      { "res$et", reset_command },
      { "return", return_command },
@@ -171,5 +171,5 @@ index 4877fe5f6..f0d71c6fd 100644
      { "vfill", vfill_command },
      { "vgfill", vfill_command },
 -- 
-2.44.2
+2.51.2
 

@@ -1,4 +1,4 @@
-From 86a9309f61a7e72eee059126ea0fc62ec055cad2 Mon Sep 17 00:00:00 2001
+From 50b6fd9e218bfab6e08076785e98563139aea132 Mon Sep 17 00:00:00 2001
 From: Yorhel <git@yorhel.nl>
 Date: Wed, 3 Jan 2024 11:32:14 +0100
 Subject: [PATCH 1/4] Disable all terminals except SVG
@@ -9,7 +9,7 @@ Subject: [PATCH 1/4] Disable all terminals except SVG
  2 files changed, 53 insertions(+), 51 deletions(-)
 
 diff --git a/src/term.h b/src/term.h
-index 37f01ae1f..5fabf92d2 100644
+index 273ddf662..ec9507ffb 100644
 --- a/src/term.h
 +++ b/src/term.h
 @@ -77,23 +77,23 @@
@@ -282,13 +282,13 @@ index 37f01ae1f..5fabf92d2 100644
 +//#include "texdraw.trm"
  
  /* METAFONT */
- #ifdef WITH_METAFONT
+ #ifdef HAVE_METAFONT
 -#include "metafont.trm"
 +//#include "metafont.trm"
  #endif
  
  /* METAPOST */
- #ifdef WITH_METAPOST
+ #ifdef HAVE_METAPOST
 -#include "metapost.trm"
 +//#include "metapost.trm"
  #endif
@@ -336,10 +336,10 @@ index 37f01ae1f..5fabf92d2 100644
  
  #endif /* !SHORT_TERMLIST */
 diff --git a/term/svg.trm b/term/svg.trm
-index 1c489f540..7c74ec50e 100644
+index b4da04401..d1951db83 100644
 --- a/term/svg.trm
 +++ b/term/svg.trm
-@@ -2293,6 +2293,7 @@ TERM_TABLE_END (svg_driver)
+@@ -2324,6 +2324,7 @@ TERM_TABLE_END (svg_driver)
  #undef LAST_TERM
  #define LAST_TERM svg_driver
  
@@ -347,7 +347,7 @@ index 1c489f540..7c74ec50e 100644
  TERM_TABLE_START (domterm_driver)
      "domterm", "DomTerm terminal emulator with embedded SVG",
      0 /* xmax */ , 0 /* ymax */ , 0 /* vchar */ , 0 /* hchar */ ,
-@@ -2326,6 +2327,7 @@ TERM_TABLE_END (domterm_driver)
+@@ -2357,6 +2358,7 @@ TERM_TABLE_END (domterm_driver)
  
  #undef LAST_TERM
  #define LAST_TERM domterm_driver
@@ -356,5 +356,5 @@ index 1c489f540..7c74ec50e 100644
  #endif /* TERM_TABLE */
  #endif /* TERM_PROTO_ONLY */
 -- 
-2.44.2
+2.51.2
 

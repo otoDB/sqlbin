@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Yoran Heling <projects@yorhel.nl>
 # SPDX-License-Identifier: AGPL-3.0-only
 
-GNUPLOT_VERSION=6.0.0
+GNUPLOT_VERSION=6.0.4
 GNUPLOT_DIR=gnuplot-$GNUPLOT_VERSION
 GNUPLOT_ARCHIVE=$GNUPLOT_DIR.tar.gz
 GNUPLOT_DOWNLOAD=https://downloads.sourceforge.net/project/gnuplot/gnuplot/$GNUPLOT_VERSION/$GNUPLOT_ARCHIVE

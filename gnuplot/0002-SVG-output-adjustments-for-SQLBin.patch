@@ -1,4 +1,4 @@
-From 9bc30c41723e149909ece1c5468bc13c4e1e16c0 Mon Sep 17 00:00:00 2001
+From 2aa66680cfff549ab011c1d95ad95b832c320cb2 Mon Sep 17 00:00:00 2001
 From: Yorhel <git@yorhel.nl>
 Date: Wed, 3 Jan 2024 11:39:00 +0100
 Subject: [PATCH 2/4] SVG output adjustments for SQLBin
@@ -14,7 +14,7 @@ Disable mousing, SQLBin doesn't handle that (yet).
  1 file changed, 6 insertions(+), 6 deletions(-)
 
 diff --git a/term/svg.trm b/term/svg.trm
-index 7c74ec50e..735d252cf 100644
+index d1951db83..d898c1671 100644
 --- a/term/svg.trm
 +++ b/term/svg.trm
 @@ -566,7 +566,7 @@ SVG_options ()
@@ -51,5 +51,5 @@ index 7c74ec50e..735d252cf 100644
  /*
   * FIXME: This code could be shared with canvas.trm
 -- 
-2.44.2
+2.51.2
 
