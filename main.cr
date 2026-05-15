@@ -362,7 +362,7 @@ class Storage
   end
 
   def cache_cleanup(max_age)
-    t1 = Time.monotonic
+    t1 = Time.instant
     oldest = Time.utc - max_age
     num, size = 0, 0
     Dir.glob("#{@path}/cache/????????????????????????????????") do |fn|
@@ -377,7 +377,7 @@ class Storage
         puts "Error deleting '#{fn}': #{ex.message}"
       end
     end
-    puts "[cache] Cleaned up #{num} files and #{size} bytes in #{(Time.monotonic-t1).total_seconds} seconds"
+    puts "[cache] Cleaned up #{num} files and #{size} bytes in #{(Time.instant-t1).total_seconds} seconds"
   end
 
   # Returns an {Int,String} for the next query to check (id,sql).
@@ -560,7 +560,7 @@ class Query
 
     # Based on PG::Statement.perform_query
     private def db_query(pgtypes, sql)
-      @t1 = Time.monotonic
+      @t1 = Time.instant
       conn = @conn.conn
       conn.send_parse_message sql
       conn.send_bind_message [] of PQ::Param, 0 # 0 for text format
@@ -627,7 +627,7 @@ class Query
     private def db_next_row
       t1 = @t1
       if t1
-        @cache.cancel if (Time.monotonic-t1).total_seconds < @min_query_time
+        @cache.cancel if (Time.instant-t1).total_seconds < @min_query_time
         @t1 = nil
       end
 
@@ -951,7 +951,7 @@ module HTML
 
     def to_s(io)
       return if @query.sql == ""
-      t1 = Time.monotonic
+      t1 = Time.instant
       results = @query.execute @ctx
 
       io << %{<table class="stripe results"><thead><tr>}
@@ -976,7 +976,7 @@ module HTML
       if results.cached?
         io << " (cached)"
       else
-        io << " in " << (Time.monotonic - t1).total_seconds << " seconds."
+        io << " in " << (Time.instant - t1).total_seconds << " seconds."
       end
       io << "</p>"
     rescue ex : PQ::PQError
@@ -1447,7 +1447,7 @@ module HTML
        Data from your SQL query is available through a <a
        href="http://gnuplot.info/docs_6.0/loc3482.html">datablock</a> named
        <code>$data</code>. Column headers are included, data is truncated
-       to the first 
+       to the first
       HTML
       @ctx.config.max_plot_rows.format io
       io << <<-HTML
