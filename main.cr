@@ -1779,9 +1779,9 @@ class Context
     end
   end
 
-  def export_helper(query, mime, ext)
+  def export_helper(query, ext)
     io = compress_out
-    res.headers["Content-Type"] = mime
+    res.headers["Content-Type"] = export_format_to_mime ext
     res.headers["Content-Disposition"] = %{attachment; filename="#{query.id || "query"}-#{Time.utc.to_s("%FT%H%M%S")}.#{ext}"}
     begin
       results = query.execute self
@@ -1826,11 +1826,11 @@ class Context
     # We *could* just send a COPY command to Postgres directly, but then we
     # need to reimplement the whole caching layer. Seems easier to emulate the
     # way that Postgres writes TSV.
-    export_helper(query, "text/tab-separated-values", "tsv") {|io, results| write_tsv io, results}
+    export_helper(query, "tsv") {|io, results| write_tsv io, results}
   end
 
   def export_sql(query)
-    export_helper(query, "application/sql", "sql") do |io, results|
+    export_helper(query, "sql") do |io, results|
       io << "CREATE TABLE sqlbin_import (\n"
       results.columns.each_with_index do |c, i|
         io << "  " << PG::EscapeHelper.escape_identifier(c.name) << " " << c.typname
@@ -1845,7 +1845,7 @@ class Context
   end
 
   def export_csv(query)
-    export_helper(query, "text/csv", "csv") do |io, results|
+    export_helper(query, "csv") do |io, results|
       csv = CSV::Builder.new io
       csv.row do |r|
         results.columns.each {|c| r << c.name}
@@ -1859,7 +1859,7 @@ class Context
   end
 
   def export_json(query)
-    export_helper(query, "application/json", "json") do |io, results|
+    export_helper(query, "json") do |io, results|
       io << "["
       while results.row < self.config.max_export_rows && results.next
         io << ',' if results.row > 1
@@ -1897,7 +1897,7 @@ class Context
   end
 
   def export_svg(query)
-    export_helper(query, "image/svg+xml", "svg") do |io, results|
+    export_helper(query, "svg") do |io, results|
       path = self.config.gnuplot_path
       raise "Gnuplot path not configured" unless path
       # Our custom sqlbin-gnuplot build strips the XML decl for embedding, let's add it back.
@@ -1909,8 +1909,20 @@ class Context
   end
 
   def export_plot(query)
-    export_helper(query, "text/plain", "plot") do |io, results|
+    export_helper(query, "plot") do |io, results|
       query.plot self, results, io
+    end
+  end
+
+  def export_format_to_mime(format)
+    case format
+    when "tsv"; "text/tab-separated-values"
+    when "sql"; "application/sql"
+    when "csv"; "text/csv"
+    when "json"; "application/json"
+    when "svg"; "image/svg+xml"
+    when "plot"; "text/plain"
+    else nil
     end
   end
 
@@ -1960,8 +1972,9 @@ class Context
     case req.path
     when "/"
       query = Query.new query_params
-      if query_params["export"]?
-        export query, query_params["export"]
+      accept_type = req.headers["Accept"]? || query_params["export"]?
+      if accept_type
+        export query, accept_type
       else
         HTML::Render.new(self, HTML::QueryPage.new self, query).write res
       end
